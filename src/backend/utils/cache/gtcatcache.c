@@ -674,6 +674,59 @@ GTCatCacheTupleUpdate(GTCatCacheIdentifier cacheId, Oid relid,
 }
 
 /*
+ * GTCatCacheTupleUpdateInPlace
+ *
+ *	Do an in-place update of a catalog tuple for the specified relation.
+ *
+ *	Note: This updates both the cache entry, and the tuple in the database
+ *	(inserting it, if it hasn't already been written out).  This should not be
+ *	called while the database is read-only.
+ */
+void
+GTCatCacheTupleUpdateInPlace(GTCatCacheIdentifier cacheId, Oid relid,
+							 HeapTuple newtuple)
+{
+	GTCatCache *cache = &gt_cat_cache[cacheId];
+	GTCatCacheEntry *entry;
+	Relation	rel;
+
+	/* Find and update the cache entry for this relation */
+	entry = find_and_update_cache_entry(cache, relid, newtuple);
+
+	/* Do an in-place update of the tuple in the database */
+	rel = table_open(cache->catalog_relid, RowExclusiveLock);
+
+	if (entry->written)
+	{
+		ScanKeyData key[1];
+		HeapTuple	oldtuple;
+		void	   *inplace_state;
+
+		ScanKeyInit(&key[0],
+					cache->key_attno,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(relid));
+
+		systable_inplace_update_begin(rel, cache->index_relid, true, NULL,
+									  1, key, &oldtuple, &inplace_state);
+		if (!HeapTupleIsValid(oldtuple))
+			elog(ERROR, "cache lookup failed for global temp relation %u", relid);
+
+		ItemPointerCopy(&oldtuple->t_self, &newtuple->t_self);
+		systable_inplace_update_finish(inplace_state, newtuple);
+
+		heap_freetuple(oldtuple);
+	}
+	else
+	{
+		CatalogTupleInsert(rel, newtuple);
+		entry->written = true;
+	}
+
+	table_close(rel, RowExclusiveLock);
+}
+
+/*
  * GTCatCacheTupleDelete
  *
  *	Delete the catalog tuple for the specified relation.
