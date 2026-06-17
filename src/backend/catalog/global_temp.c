@@ -53,6 +53,7 @@
 
 #include "access/amapi.h"
 #include "access/genam.h"
+#include "access/multixact.h"
 #include "access/parallel.h"
 #include "access/table.h"
 #include "access/tableam.h"
@@ -67,6 +68,7 @@
 #include "miscadmin.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
+#include "storage/proc.h"
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
 #include "utils/gtcatcache.h"
@@ -167,6 +169,14 @@ static List *gtrs_invalidated = NIL;
 static List *gtrs_dropped = NIL;
 static bool processing_invalidated_gtrs = false;
 static SubTransactionId processed_dropped_subid = InvalidSubTransactionId;
+
+/*
+ * Latest minimum values of relfrozenxid and relminmxid over all global
+ * temporary tables, if changed in the current transaction.
+ */
+static TransactionId min_relfrozenxid = InvalidTransactionId;
+static MultiXactId min_relminmxid = InvalidMultiXactId;
+static bool min_frozenxids_updated = false;
 
 /*
  * gtr_shared_usage
@@ -949,6 +959,32 @@ TrackGlobalTempRelation(Relation relation)
 	{
 		gtr_record_usage(relation->rd_id, relation->rd_rel->relkind);
 		InsertPgTempClassTuple(relation);
+
+		/*
+		 * Update the minimum frozen XIDs for this transaction, to account for
+		 * this relation.  On commit, these will be saved as tempfrozenxid and
+		 * tempminmxid for this backend.
+		 */
+		if (TransactionIdIsValid(relation->rd_rel->relfrozenxid) &&
+			MultiXactIdIsValid(relation->rd_rel->relminmxid))
+		{
+			if (!TransactionIdIsValid(min_relfrozenxid))
+				min_relfrozenxid = MyProc->tempfrozenxid;
+			if (!MultiXactIdIsValid(min_relminmxid))
+				min_relminmxid = MyProc->tempminmxid;
+
+			if (!TransactionIdIsValid(min_relfrozenxid) ||
+				TransactionIdPrecedes(relation->rd_rel->relfrozenxid,
+									  min_relfrozenxid))
+				min_relfrozenxid = relation->rd_rel->relfrozenxid;
+
+			if (!MultiXactIdIsValid(min_relminmxid) ||
+				MultiXactIdPrecedes(relation->rd_rel->relminmxid,
+									min_relminmxid))
+				min_relminmxid = relation->rd_rel->relminmxid;
+
+			min_frozenxids_updated = true;
+		}
 	}
 	Assert(PgTempClassTupleExists(relation->rd_id));
 }
@@ -975,6 +1011,9 @@ ForgetGlobalTempRelation(Oid relid)
 
 	/* Delete its pg_temp_class tuple */
 	DeletePgTempClassTuple(relid);
+
+	/* Update this backend's tempfrozenxid and tempminmxid */
+	UpdateTempFrozenXids();
 }
 
 /*
@@ -1165,12 +1204,36 @@ ProcessInvalidatedGlobalTempRelations(void)
 		if (tuples_deleted)
 			CommandCounterIncrement();
 
+		/* Update this backend's tempfrozenxid and tempminmxid */
+		UpdateTempFrozenXids();
+
 		/* All dropped relations have been processed, as of this subxact */
 		processed_dropped_subid = GetCurrentSubTransactionId();
 	}
 
 	/* Done processing */
 	processing_invalidated_gtrs = false;
+}
+
+/*
+ * UpdateTempFrozenXids
+ *
+ *	Update the tempfrozenxid and tempminmxid values for this backend by
+ *	finding the minimum relfrozenxid and relminmxid values in pg_temp_class --
+ *	i.e., the minimum frozen XIDs over all global temporary relations in use
+ *	in this backend.
+ *
+ *	The new values are set in this process's PGPROC struct when the current
+ *	transaction is committed, or discarded if the transaction is rolled back.
+ *
+ *	If no global temporary relations are in use, Invalid*Ids will be set.
+ */
+void
+UpdateTempFrozenXids(void)
+{
+	/* Get the new minimum values and flag them to be applied on commit */
+	GTCatCacheGetMinFrozenXids(&min_relfrozenxid, &min_relminmxid);
+	min_frozenxids_updated = true;
 }
 
 /*
@@ -1247,6 +1310,19 @@ AtEOXact_GlobalTempRelation(bool isCommit)
 	}
 	processing_invalidated_gtrs = false;
 	processed_dropped_subid = InvalidSubTransactionId;
+
+	/*
+	 * On commit, save any new tempfrozenxid and tempminmxid values to our
+	 * PGPROC struct.  On rollback, any new values are discarded.
+	 */
+	if (min_frozenxids_updated && isCommit)
+	{
+		MyProc->tempfrozenxid = min_relfrozenxid;
+		MyProc->tempminmxid = min_relminmxid;
+	}
+	min_relfrozenxid = InvalidTransactionId;
+	min_relminmxid = InvalidMultiXactId;
+	min_frozenxids_updated = false;
 
 	/* Clean up global temporary catalog caches */
 	AtEOXact_GTCatCache(isCommit);
