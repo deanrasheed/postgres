@@ -19,11 +19,13 @@
 
 #include "postgres.h"
 
+#include "access/parallel.h"
 #include "access/visibilitymap.h"
 #include "access/xact.h"
 #include "access/xlog.h"
 #include "access/xloginsert.h"
 #include "access/xlogutils.h"
+#include "catalog/global_temp.h"
 #include "catalog/storage.h"
 #include "catalog/storage_xlog.h"
 #include "miscadmin.h"
@@ -119,19 +121,35 @@ AddPendingSync(const RelFileLocator *rlocator)
  * pass register_delete = false.
  */
 SMgrRelation
-RelationCreateStorage(RelFileLocator rlocator, char relpersistence,
+RelationCreateStorage(Oid relid, RelFileLocator rlocator, char relpersistence,
 					  bool register_delete)
 {
 	SMgrRelation srel;
 	ProcNumber	procNumber;
 	bool		needs_wal;
 
-	Assert(!IsInParallelMode());	/* couldn't update pendingSyncHash */
+	/*
+	 * Couldn't update pendingSyncHash in parallel mode.  Global temporary
+	 * relations don't use it, and so their storage can be created at any time
+	 * by the parallel leader, but not by workers.
+	 */
+	Assert(!IsInParallelMode() ||
+		   (relpersistence == RELPERSISTENCE_GLOBAL_TEMP &&
+			!IsParallelWorker()));
+
+	/* relid is only needed for global temporary relations */
+	Assert(OidIsValid(relid) || relpersistence != RELPERSISTENCE_GLOBAL_TEMP);
 
 	switch (relpersistence)
 	{
 		case RELPERSISTENCE_TEMP:
 			procNumber = ProcNumberForTempRelations();
+			needs_wal = false;
+			break;
+		case RELPERSISTENCE_GLOBAL_TEMP:
+			/* Track storage created for global temporary relations */
+			procNumber = ProcNumberForTempRelations();
+			TrackGlobalTempRelationStorage(relid, rlocator, true);
 			needs_wal = false;
 			break;
 		case RELPERSISTENCE_UNLOGGED:
@@ -208,6 +226,10 @@ RelationDropStorage(Relation rel)
 {
 	PendingRelDelete *pending;
 
+	/* Track to-be-deleted storage for global temporary relations */
+	if (RelationIsGlobalTemp(rel))
+		TrackGlobalTempRelationStorage(rel->rd_id, rel->rd_locator, false);
+
 	/* Add the relation to the list of stuff to delete at commit */
 	pending = (PendingRelDelete *)
 		MemoryContextAlloc(TopMemoryContext, sizeof(PendingRelDelete));
@@ -276,6 +298,53 @@ RelationPreserveStorage(RelFileLocator rlocator, bool atCommit)
 			prev = pending;
 		}
 	}
+}
+
+/*
+ * RelationMatchStorageLifetime
+ *		Make some storage last as long as some other storage does.
+ *
+ * On return, "rlocator" will be deleted at (sub)transaction abort if and only
+ * if "other" will be, as though both had been created at the same time.  This
+ * is used for global temporary indexes, whose storage must be deleted if and
+ * only if their table's storage is.
+ */
+void
+RelationMatchStorageLifetime(RelFileLocator rlocator, RelFileLocator other)
+{
+	PendingRelDelete *mine = NULL;
+	PendingRelDelete *others = NULL;
+
+	for (PendingRelDelete *pending = pendingDeletes; pending != NULL;
+		 pending = pending->next)
+	{
+		if (pending->atCommit)
+			continue;
+		if (mine == NULL && RelFileLocatorEquals(rlocator, pending->rlocator))
+			mine = pending;
+		else if (others == NULL && RelFileLocatorEquals(other, pending->rlocator))
+			others = pending;
+	}
+
+	if (others == NULL)
+	{
+		/* Don't delete it at abort */
+		RelationPreserveStorage(rlocator, false);
+		return;
+	}
+
+	if (mine == NULL)
+	{
+		/* It wasn't going to be deleted at abort, but now it must be */
+		mine = (PendingRelDelete *)
+			MemoryContextAlloc(TopMemoryContext, sizeof(PendingRelDelete));
+		mine->rlocator = rlocator;
+		mine->procNumber = others->procNumber;
+		mine->atCommit = false;
+		mine->next = pendingDeletes;
+		pendingDeletes = mine;
+	}
+	mine->nestLevel = others->nestLevel;
 }
 
 /*
@@ -422,6 +491,13 @@ RelationTruncate(Relation rel, BlockNumber nblocks)
 	smgrtruncate(RelationGetSmgr(rel), forks, nforks, old_blocks, blocks);
 
 	END_CRIT_SECTION();
+
+	/*
+	 * If this is a global temporary relation, mark it as empty, if we
+	 * truncated it to zero size.
+	 */
+	if (RelationIsGlobalTemp(rel) && nblocks == 0)
+		SetGlobalTempRelationStorageNonEmpty(rel->rd_locator, false);
 
 	/* We've done all the critical work, so checkpoints are OK now. */
 	MyProc->delayChkptFlags &= ~(DELAY_CHKPT_START | DELAY_CHKPT_COMPLETE);

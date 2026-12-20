@@ -397,6 +397,7 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
 									 ShareUpdateExclusiveLock, 0,
 									 RangeVarCallbackForStats, &locked_table);
+	stats_reject_global_temp(relid);
 
 	/*
 	 * Parsing the MCV and expression inputs below can run user-defined code
@@ -1815,6 +1816,7 @@ pg_clear_extended_stats(PG_FUNCTION_ARGS)
 	relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
 									 ShareUpdateExclusiveLock, 0,
 									 RangeVarCallbackForStats, &locked_table);
+	stats_reject_global_temp(relid);
 
 	/* Now check if the namespace of the stats object exists. */
 	nspoid = get_namespace_oid(nspname, true);

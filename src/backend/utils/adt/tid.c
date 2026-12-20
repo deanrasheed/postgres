@@ -346,8 +346,13 @@ currtid_internal(Relation rel, const ItemPointerData *tid)
 					   get_namespace_name(RelationGetNamespace(rel)),
 					   RelationGetRelationName(rel)));
 
-	/* Temporary and unlogged relations are inaccessible during recovery. */
-	if (!RelationIsPermanent(rel) && RecoveryInProgress())
+	/*
+	 * Temporary and unlogged relations are inaccessible during recovery,
+	 * except for global temporary relations, which can be read (see
+	 * get_relation_info()).
+	 */
+	if (!RelationIsPermanent(rel) && !RelationIsGlobalTemp(rel) &&
+		RecoveryInProgress())
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot access temporary or unlogged relations during recovery")));

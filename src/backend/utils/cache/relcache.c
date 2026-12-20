@@ -41,6 +41,7 @@
 #include "access/xact.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
+#include "catalog/global_temp.h"
 #include "catalog/heap.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
@@ -69,6 +70,7 @@
 #include "commands/policy.h"
 #include "commands/publicationcmds.h"
 #include "commands/trigger.h"
+#include "commands/vacuum.h"
 #include "common/int.h"
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
@@ -338,6 +340,10 @@ static void unlink_initfile(const char *initfilename, int elevel);
  *		an attribute were to be added after scanning pg_class and before
  *		scanning pg_attribute, relnatts wouldn't match.
  *
+ *		If targetRelId is a global temporary relation, the returned pg_class
+ *		tuple is updated to reflect any session-local overrides from changes
+ *		made to the relation in this session.
+ *
  *		NB: the returned tuple has been copied into palloc'd storage
  *		and must eventually be freed with heap_freetuple.
  */
@@ -404,6 +410,25 @@ ScanPgRelation(Oid targetRelId, bool indexOK, bool force_non_historic)
 		UnregisterSnapshot(snapshot);
 
 	table_close(pg_class_desc, AccessShareLock);
+
+	/*
+	 * For a global temporary relation, update the pg_class tuple with any
+	 * session-local values.
+	 */
+	if (HeapTupleIsValid(pg_class_tuple))
+	{
+		Form_pg_class pg_class_form;
+
+		pg_class_form = (Form_pg_class) GETSTRUCT(pg_class_tuple);
+
+		if (pg_class_form->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		{
+			GtrInfo    *gtr_info = GetGlobalTempRelationInfo(targetRelId);
+
+			if (gtr_info != NULL)
+				COPY_PG_CLASS_GTR_INFO(gtr_info, pg_class_form);
+		}
+	}
 
 	return pg_class_tuple;
 }
@@ -1211,8 +1236,9 @@ retry:
 			else
 			{
 				/*
-				 * If it's a temp table, but not one of ours, we have to use
-				 * the slow, grotty method to figure out the owning backend.
+				 * If it's a local temp table, but not one of ours, we have to
+				 * use the slow, grotty method to figure out the owning
+				 * backend.
 				 *
 				 * Note: it's possible that rd_backend gets set to
 				 * MyProcNumber here, in case we are looking at a pg_class
@@ -1228,6 +1254,10 @@ retry:
 				Assert(relation->rd_backend != INVALID_PROC_NUMBER);
 				relation->rd_islocaltemp = false;
 			}
+			break;
+		case RELPERSISTENCE_GLOBAL_TEMP:
+			relation->rd_backend = ProcNumberForTempRelations();
+			relation->rd_islocaltemp = false;
 			break;
 		default:
 			elog(ERROR, "invalid relpersistence: %c",
@@ -1499,8 +1529,7 @@ RelationInitIndexAccessInfo(Relation relation)
 	 * contains variable-length and possibly-null fields, we have to do this
 	 * honestly rather than just treating it as a Form_pg_index struct.
 	 */
-	tuple = SearchSysCache1(INDEXRELID,
-							ObjectIdGetDatum(RelationGetRelid(relation)));
+	tuple = GetEffectivePgIndexTuple(RelationGetRelid(relation));
 	if (!HeapTupleIsValid(tuple))
 		elog(ERROR, "cache lookup failed for index %u",
 			 RelationGetRelid(relation));
@@ -1508,7 +1537,7 @@ RelationInitIndexAccessInfo(Relation relation)
 	relation->rd_indextuple = heap_copytuple(tuple);
 	relation->rd_index = (Form_pg_index) GETSTRUCT(relation->rd_indextuple);
 	MemoryContextSwitchTo(oldcontext);
-	ReleaseSysCache(tuple);
+	heap_freetuple(tuple);
 
 	/*
 	 * Look up the index's access method, save the OID of its handler function
@@ -2167,6 +2196,15 @@ RelationIdGetRelation(Oid relationId)
 			Assert(rd->rd_isvalid ||
 				   (rd->rd_isnailed && !criticalRelcachesBuilt));
 		}
+
+		/*
+		 * If it's a global temporary relation, make sure it has been
+		 * initialized for use in this backend.  Even if the entry was already
+		 * valid, that might not have been done yet, if a previous attempt
+		 * failed.  (This does nothing in a parallel worker.)
+		 */
+		if (RelationIsGlobalTemp(rd) && !rd->rd_gtrinit)
+			InitGlobalTempRelation(rd);
 		return rd;
 	}
 
@@ -2176,7 +2214,11 @@ RelationIdGetRelation(Oid relationId)
 	 */
 	rd = RelationBuildDesc(relationId, true);
 	if (RelationIsValid(rd))
+	{
 		RelationIncrementReferenceCount(rd);
+		if (RelationIsGlobalTemp(rd))
+			InitGlobalTempRelation(rd);
+	}
 	return rd;
 }
 
@@ -2238,6 +2280,42 @@ RelationDecrementReferenceCount(Relation rel)
 	rel->rd_refcnt -= 1;
 	if (!IsBootstrapProcessingMode())
 		ResourceOwnerForgetRelationRef(CurrentResourceOwner, rel);
+}
+
+/*
+ * RelationMarkInvalid
+ *		Mark a relation as invalid, if it's in the relcache, forcing it to be
+ *		reloaded on next access.
+ */
+void
+RelationMarkInvalid(Oid relid)
+{
+	Relation	relation;
+
+	RelationIdCacheLookup(relid, relation);
+	if (RelationIsValid(relation) && relation->rd_isvalid)
+		RelationInvalidateRelation(relation);
+}
+
+/*
+ * RelationReloadGtrInfo
+ *		For a global temporary relation, update the relcache entry (if any)
+ *		from the session-local GtrInfo values.
+ */
+void
+RelationReloadGtrInfo(Oid relid)
+{
+	Relation	relation;
+
+	RelationIdCacheLookup(relid, relation);
+	if (RelationIsValid(relation))
+	{
+		GtrInfo    *gtr_info = GetGlobalTempRelationInfo(relid);
+
+		/* NULL if the relation has been dropped in this transaction */
+		if (gtr_info != NULL)
+			COPY_PG_CLASS_GTR_INFO(gtr_info, relation->rd_rel);
+	}
 }
 
 /*
@@ -2372,8 +2450,7 @@ RelationReloadIndexInfo(Relation relation)
 		HeapTuple	tuple;
 		Form_pg_index index;
 
-		tuple = SearchSysCache1(INDEXRELID,
-								ObjectIdGetDatum(RelationGetRelid(relation)));
+		tuple = GetEffectivePgIndexTuple(RelationGetRelid(relation));
 		if (!HeapTupleIsValid(tuple))
 			elog(ERROR, "cache lookup failed for index %u",
 				 RelationGetRelid(relation));
@@ -2401,7 +2478,7 @@ RelationReloadIndexInfo(Relation relation)
 		HeapTupleHeaderSetXmin(relation->rd_indextuple->t_data,
 							   HeapTupleHeaderGetXmin(tuple->t_data));
 
-		ReleaseSysCache(tuple);
+		heap_freetuple(tuple);
 	}
 
 	/* Okay, now it's valid again */
@@ -2568,6 +2645,13 @@ RelationInvalidateRelation(Relation relation)
 	relation->rd_amcache = NULL;
 
 	relation->rd_isvalid = false;
+
+	/*
+	 * If it's a global temporary relation, make sure that it is initialized
+	 * again, after it has been rebuilt (a prior initialization might have
+	 * been undone, by DISCARD or by rollback).
+	 */
+	relation->rd_gtrinit = false;
 }
 
 /*
@@ -2990,6 +3074,9 @@ RelationCacheInvalidateEntry(Oid relationId)
 			if (in_progress_list[i].reloid == relationId)
 				in_progress_list[i].invalidated = true;
 	}
+
+	/* Additional processing required for global temporary relations */
+	InvalidateGlobalTempRelation(relationId);
 }
 
 /*
@@ -3134,6 +3221,9 @@ RelationCacheInvalidate(bool debug_discard)
 		/* Any RelationBuildDesc() on the stack must start over. */
 		for (i = 0; i < in_progress_list_len; i++)
 			in_progress_list[i].invalidated = true;
+
+	/* Invalidate all in-use global temporary relations */
+	InvalidateGlobalTempRelation(InvalidOid);
 }
 
 static void
@@ -3686,10 +3776,13 @@ RelationBuildLocalRelation(const char *relname,
 
 	/* set up persistence and relcache fields dependent on it */
 	rel->rd_rel->relpersistence = relpersistence;
+	/* the caller is responsible for initializing a new global temp rel */
+	rel->rd_gtrinit = (relpersistence == RELPERSISTENCE_GLOBAL_TEMP);
 	switch (relpersistence)
 	{
 		case RELPERSISTENCE_UNLOGGED:
 		case RELPERSISTENCE_PERMANENT:
+			Assert(!isTempOrTempToastNamespace(relnamespace));
 			rel->rd_backend = INVALID_PROC_NUMBER;
 			rel->rd_islocaltemp = false;
 			break;
@@ -3697,6 +3790,11 @@ RelationBuildLocalRelation(const char *relname,
 			Assert(isTempOrTempToastNamespace(relnamespace));
 			rel->rd_backend = ProcNumberForTempRelations();
 			rel->rd_islocaltemp = true;
+			break;
+		case RELPERSISTENCE_GLOBAL_TEMP:
+			Assert(!isTempOrTempToastNamespace(relnamespace));
+			rel->rd_backend = ProcNumberForTempRelations();
+			rel->rd_islocaltemp = false;
 			break;
 		default:
 			elog(ERROR, "invalid relpersistence: %c", relpersistence);
@@ -3816,6 +3914,7 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	ItemPointerData otid;
 	HeapTuple	tuple;
 	Form_pg_class classform;
+	GtrInfo    *gtr_info;
 	MultiXactId minmulti = InvalidMultiXactId;
 	TransactionId freezeXid = InvalidTransactionId;
 	RelFileLocator newrlocator;
@@ -3852,7 +3951,8 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 				 errmsg("unexpected request for new relfilenumber in binary upgrade mode")));
 
 	/*
-	 * Get a writable copy of the pg_class tuple for the given relation.
+	 * Get a writable copy of the relation's pg_class tuple and, for a global
+	 * temporary relation, a writable copy of its GtrInfo.
 	 */
 	pg_class = table_open(RelationRelationId, RowExclusiveLock);
 
@@ -3863,6 +3963,11 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 			 RelationGetRelid(relation));
 	otid = tuple->t_self;
 	classform = (Form_pg_class) GETSTRUCT(tuple);
+
+	if (classform->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		gtr_info = GetGlobalTempRelationInfoForUpdate(RelationGetRelid(relation));
+	else
+		gtr_info = NULL;
 
 	/*
 	 * Schedule unlinking of the old storage at transaction commit, except
@@ -3919,7 +4024,8 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 		/* handle these directly, at least for now */
 		SMgrRelation srel;
 
-		srel = RelationCreateStorage(newrlocator, persistence, true);
+		srel = RelationCreateStorage(relation->rd_id, newrlocator,
+									 persistence, true);
 		smgrclose(srel);
 	}
 	else
@@ -3967,22 +4073,34 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	}
 	else
 	{
-		/* Normal case, update the pg_class entry */
-		classform->relfilenode = newrelfilenumber;
+		/* Normal case, update the pg_class or GtrInfo (not both) */
+		SetEffectiveAttr(classform, gtr_info, relfilenode, newrelfilenumber, NULL);
 
 		/* relpages etc. never change for sequences */
 		if (relation->rd_rel->relkind != RELKIND_SEQUENCE)
 		{
-			classform->relpages = 0;	/* it's empty until further notice */
-			classform->reltuples = -1;
-			classform->relallvisible = 0;
-			classform->relallfrozen = 0;
+			/* it's empty until further notice */
+			SetEffectiveAttr(classform, gtr_info, relpages, 0, NULL);
+			SetEffectiveAttr(classform, gtr_info, reltuples, -1, NULL);
+			SetEffectiveAttr(classform, gtr_info, relallvisible, 0, NULL);
+			SetEffectiveAttr(classform, gtr_info, relallfrozen, 0, NULL);
 		}
-		classform->relfrozenxid = freezeXid;
-		classform->relminmxid = minmulti;
-		classform->relpersistence = persistence;
+		SetEffectiveAttr(classform, gtr_info, relfrozenxid, freezeXid, NULL);
+		SetEffectiveAttr(classform, gtr_info, relminmxid, minmulti, NULL);
 
-		CatalogTupleUpdate(pg_class, &otid, tuple);
+		/* relpersistence can only change for permanent relations */
+		if (gtr_info != NULL)
+		{
+			Assert(classform->relpersistence == persistence);
+
+			/* No pg_class update, but we still need a relcache inval */
+			CacheInvalidateRelcacheByTuple(tuple);
+		}
+		else
+		{
+			classform->relpersistence = persistence;
+			CatalogTupleUpdate(pg_class, &otid, tuple);
+		}
 	}
 
 	UnlockTuple(pg_class, &otid, InplaceUpdateTupleLock);
@@ -3991,8 +4109,8 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	table_close(pg_class, RowExclusiveLock);
 
 	/*
-	 * Make the pg_class row change or relation map change visible.  This will
-	 * cause the relcache entry to get updated, too.
+	 * Make the pg_class row, GtrInfo, or relation map change visible.  This
+	 * will cause the relcache entry to get updated, too.
 	 */
 	CommandCounterIncrement();
 
@@ -4017,6 +4135,13 @@ RelationAssumeNewRelfilelocator(Relation relation)
 	relation->rd_newRelfilelocatorSubid = GetCurrentSubTransactionId();
 	if (relation->rd_firstRelfilelocatorSubid == InvalidSubTransactionId)
 		relation->rd_firstRelfilelocatorSubid = relation->rd_newRelfilelocatorSubid;
+
+	/*
+	 * For a global temporary relation, pass the message on (its "in use" flag
+	 * might need to be updated).
+	 */
+	if (RelationIsGlobalTemp(relation))
+		GlobalTempRelationAssumeNewRelfilelocator(relation->rd_id);
 
 	/* Flag relation as needing eoxact cleanup (to clear these fields) */
 	EOXactListAdd(relation);
@@ -4917,6 +5042,8 @@ RelationGetIndexList(Relation relation)
 	while (HeapTupleIsValid(htup = systable_getnext(indscan)))
 	{
 		Form_pg_index index = (Form_pg_index) GETSTRUCT(htup);
+		bool		indisvalid;
+		GtrInfo    *gtr_info;
 
 		/*
 		 * Ignore any indexes that are currently being dropped.  This will
@@ -4941,6 +5068,12 @@ RelationGetIndexList(Relation relation)
 			continue;
 
 		/*
+		 * Global temporary indexes may override indisvalid locally.
+		 */
+		gtr_info = GetGlobalTempRelationInfo(index->indexrelid);
+		indisvalid = GetEffectiveAttr(index, gtr_info, indisvalid);
+
+		/*
 		 * Remember primary key index, if any.  For regular tables we do this
 		 * only if the index is valid; but for partitioned tables, then we do
 		 * it even if it's invalid.
@@ -4951,7 +5084,7 @@ RelationGetIndexList(Relation relation)
 		 * partitioned tables.
 		 */
 		if (index->indisprimary &&
-			(index->indisvalid ||
+			(indisvalid ||
 			 relation->rd_rel->relkind == RELKIND_PARTITIONED_TABLE))
 		{
 			pkeyIndex = index->indexrelid;
@@ -4961,7 +5094,7 @@ RelationGetIndexList(Relation relation)
 		if (!index->indimmediate)
 			continue;
 
-		if (!index->indisvalid)
+		if (!indisvalid)
 			continue;
 
 		/* remember explicitly chosen replica index */

@@ -35,6 +35,7 @@
 #include "access/tableam.h"
 #include "access/transam.h"
 #include "access/xact.h"
+#include "catalog/global_temp.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_inherits.h"
@@ -58,7 +59,9 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
+#include "utils/lsyscache.h"
 #include "utils/injection_point.h"
+#include "utils/inval.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
@@ -1107,6 +1110,11 @@ get_all_vacuum_rels(MemoryContext vac_context, int options)
 			!isTempOrTempToastNamespace(classForm->relnamespace))
 			continue;
 
+		/* Skip global temporary relations not used */
+		if (classForm->relpersistence == RELPERSISTENCE_GLOBAL_TEMP &&
+			!GlobalTempRelationHasData(relid))
+			continue;
+
 		/* check permissions of relation */
 		if (!vacuum_is_permitted_for_relation(relid, classForm, options, true))
 			continue;
@@ -1163,7 +1171,7 @@ vacuum_get_cutoffs(Relation rel, const VacuumParams *params,
 	freeze_table_age = params->freeze_table_age;
 	multixact_freeze_table_age = params->multixact_freeze_table_age;
 
-	/* Set pg_class fields in cutoffs */
+	/* Set pg_class / GtrInfo fields in cutoffs */
 	cutoffs->relfrozenxid = rel->rd_rel->relfrozenxid;
 	cutoffs->relminmxid = rel->rd_rel->relminmxid;
 
@@ -1451,7 +1459,8 @@ vac_estimate_reltuples(Relation relation,
  *	vac_update_relstats() -- update statistics for one relation
  *
  *		Update the whole-relation statistics that are kept in its pg_class
- *		row.  There are additional stats that will be updated if we are
+ *		row (and the session-local GtrInfo struct, for a global temporary
+ *		relation).  There are additional stats that will be updated if we are
  *		doing ANALYZE, but we always update these stats.  This routine works
  *		for both index and heap relation entries in pg_class.
  *
@@ -1503,53 +1512,63 @@ vac_update_relstats(Relation relation,
 	HeapTuple	ctup;
 	void	   *inplace_state;
 	Form_pg_class pgcform;
+	GtrInfo    *gtr_info;
 	bool		dirty,
 				futurexid,
 				futuremxid;
 	TransactionId oldfrozenxid;
 	MultiXactId oldminmulti;
 
-	rd = table_open(RelationRelationId, RowExclusiveLock);
+	/*
+	 * For a global temporary relation, do an in-place update of its GtrInfo
+	 * so that it behaves the same as a permanent relation.  Its pg_class
+	 * entry is not touched at all, since all the values that we might update
+	 * are session-local, except for relhasindex, relhasrules, and
+	 * relhastriggers, which we leave alone (ANALYZE only holds
+	 * AccessShareLock on a global temporary table, so it cannot safely update
+	 * them).
+	 */
+	if (RelationIsGlobalTemp(relation))
+	{
+		gtr_info = GetGlobalTempRelationInfoForInPlaceUpdate(relid);
+		rd = NULL;
+		ctup = NULL;
+		inplace_state = NULL;
+		pgcform = NULL;
+	}
+	else
+	{
+		gtr_info = NULL;
 
-	/* Fetch a copy of the tuple to scribble on */
-	ScanKeyInit(&key[0],
-				Anum_pg_class_oid,
-				BTEqualStrategyNumber, F_OIDEQ,
-				ObjectIdGetDatum(relid));
-	systable_inplace_update_begin(rd, ClassOidIndexId, true,
-								  NULL, 1, key, &ctup, &inplace_state);
-	if (!HeapTupleIsValid(ctup))
-		elog(ERROR, "pg_class entry for relid %u vanished during vacuuming",
-			 relid);
-	pgcform = (Form_pg_class) GETSTRUCT(ctup);
+		rd = table_open(RelationRelationId, RowExclusiveLock);
 
-	/* Apply statistical updates, if any, to copied tuple */
+		/* Fetch a copy of the tuple to scribble on */
+		ScanKeyInit(&key[0],
+					Anum_pg_class_oid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(relid));
+		systable_inplace_update_begin(rd, ClassOidIndexId, true,
+									  NULL, 1, key, &ctup, &inplace_state);
+		if (!HeapTupleIsValid(ctup))
+			elog(ERROR, "pg_class entry for relid %u vanished during vacuuming",
+				 relid);
+		pgcform = (Form_pg_class) GETSTRUCT(ctup);
+	}
+
+	/* Apply statistical updates, if any, to copied tuple / gtr_info */
 
 	dirty = false;
-	if (pgcform->relpages != (int32) num_pages)
-	{
-		pgcform->relpages = (int32) num_pages;
-		dirty = true;
-	}
-	if (pgcform->reltuples != (float4) num_tuples)
-	{
-		pgcform->reltuples = (float4) num_tuples;
-		dirty = true;
-	}
-	if (pgcform->relallvisible != (int32) num_all_visible_pages)
-	{
-		pgcform->relallvisible = (int32) num_all_visible_pages;
-		dirty = true;
-	}
-	if (pgcform->relallfrozen != (int32) num_all_frozen_pages)
-	{
-		pgcform->relallfrozen = (int32) num_all_frozen_pages;
-		dirty = true;
-	}
+	SetEffectiveAttr(pgcform, gtr_info, relpages, (int32) num_pages, &dirty);
+	SetEffectiveAttr(pgcform, gtr_info, reltuples,
+					 (float4) num_tuples, &dirty);
+	SetEffectiveAttr(pgcform, gtr_info, relallvisible,
+					 (int32) num_all_visible_pages, &dirty);
+	SetEffectiveAttr(pgcform, gtr_info, relallfrozen,
+					 (int32) num_all_frozen_pages, &dirty);
 
 	/* Apply DDL updates, but not inside an outer transaction (see above) */
 
-	if (!in_outer_xact)
+	if (!in_outer_xact && gtr_info == NULL)
 	{
 		/*
 		 * If we didn't find any indexes, reset relhasindex.
@@ -1582,8 +1601,26 @@ vac_update_relstats(Relation relation,
 	 * it's corrupt, and overwrite with the oldest remaining XID in the table.
 	 * This should match vac_update_datfrozenxid() concerning what we consider
 	 * to be "in the future".
+	 *
+	 * For a global temporary relation, frozenxid is only valid for the data
+	 * in our local instance of the relation, and is kept in memory, in its
+	 * session-local GtrInfo struct, instead of pg_class.  This contributes
+	 * towards gtt_frozenxid for this backend and allows
+	 * vac_update_datfrozenxid() to advance datfrozenxid once every backend
+	 * accessing the relation has vacuumed it.
+	 *
+	 * If our local instance of a global temporary relation is empty (perhaps
+	 * because VACUUM just truncated it), its frozenxid and minmulti are
+	 * invalid, and we leave them that way, so that it doesn't hold back
+	 * datfrozenxid.
 	 */
-	oldfrozenxid = pgcform->relfrozenxid;
+	if (gtr_info != NULL && !TransactionIdIsValid(gtr_info->relfrozenxid))
+	{
+		frozenxid = InvalidTransactionId;
+		minmulti = InvalidMultiXactId;
+	}
+
+	oldfrozenxid = GetEffectiveAttr(pgcform, gtr_info, relfrozenxid);
 	futurexid = false;
 	if (frozenxid_updated)
 		*frozenxid_updated = false;
@@ -1598,15 +1635,14 @@ vac_update_relstats(Relation relation,
 
 		if (update)
 		{
-			pgcform->relfrozenxid = frozenxid;
-			dirty = true;
+			SetEffectiveAttr(pgcform, gtr_info, relfrozenxid, frozenxid, &dirty);
 			if (frozenxid_updated)
 				*frozenxid_updated = true;
 		}
 	}
 
 	/* Similarly for relminmxid */
-	oldminmulti = pgcform->relminmxid;
+	oldminmulti = GetEffectiveAttr(pgcform, gtr_info, relminmxid);
 	futuremxid = false;
 	if (minmulti_updated)
 		*minmulti_updated = false;
@@ -1621,20 +1657,37 @@ vac_update_relstats(Relation relation,
 
 		if (update)
 		{
-			pgcform->relminmxid = minmulti;
-			dirty = true;
+			SetEffectiveAttr(pgcform, gtr_info, relminmxid, minmulti, &dirty);
 			if (minmulti_updated)
 				*minmulti_updated = true;
 		}
 	}
 
-	/* If anything changed, write out the tuple. */
-	if (dirty)
-		systable_inplace_update_finish(inplace_state, ctup);
+	if (gtr_info != NULL)
+	{
+		/*
+		 * If anything changed in a global temporary relation, do a relcache
+		 * inval, to cause the new values to be loaded.  (This only affects
+		 * our own relcache, since the values are session-local, but there's
+		 * no way to send a local-only inval.)  Also schedule gtt_frozenxid
+		 * and gtt_minmxid to be updated at the end of the transaction.
+		 */
+		if (dirty)
+		{
+			CacheInvalidateRelcacheByRelid(relid);
+			UpdateGlobalTempFrozenXids();
+		}
+	}
 	else
-		systable_inplace_update_cancel(inplace_state);
+	{
+		/* If anything changed, write out the tuple. */
+		if (dirty)
+			systable_inplace_update_finish(inplace_state, ctup);
+		else
+			systable_inplace_update_cancel(inplace_state);
 
-	table_close(rd, RowExclusiveLock);
+		table_close(rd, RowExclusiveLock);
+	}
 
 	if (futurexid)
 		ereport(WARNING,
@@ -1648,6 +1701,45 @@ vac_update_relstats(Relation relation,
 				 errmsg_internal("overwrote invalid relminmxid value %u with new value %u for table \"%s\"",
 								 oldminmulti, minmulti,
 								 RelationGetRelationName(relation))));
+}
+
+
+/*
+ *	vac_get_min_global_temp_frozenxids() -- get min temp XIDs over all backends
+ *
+ *		min_global_temp_frozenxid is set to the minimum gtt_frozenxid from all
+ *		backends (including us) connected to our database.
+ *
+ *		min_global_temp_minmxid is set to the minimum gtt_minmxid from all backends
+ *		(including us) connected to our database.
+ *
+ *		The values returned will be Invalid*Ids, if no backend is accessing
+ *		global temporary tables in our database.
+ */
+static void
+vac_get_min_global_temp_frozenxids(TransactionId *min_global_temp_frozenxid,
+								   MultiXactId *min_global_temp_minmxid)
+{
+	/* Defaults, if no other backends found */
+	*min_global_temp_frozenxid = InvalidTransactionId;
+	*min_global_temp_minmxid = InvalidMultiXactId;
+
+	LWLockAcquire(ProcArrayLock, LW_SHARED);
+	for (int i = 0; i < ProcGlobal->allProcCount; i++)
+	{
+		PGPROC	   *proc = GetPGProcByNumber(i);
+
+		/* Ignore backends not connected to our database */
+		if (proc->pid == 0)
+			continue;
+		if (proc->databaseId != MyDatabaseId)
+			continue;
+
+		/* Update the minimum return values */
+		LowerGlobalTempMinXids(proc->gtt_frozenxid, proc->gtt_minmxid,
+							   min_global_temp_frozenxid, min_global_temp_minmxid);
+	}
+	LWLockRelease(ProcArrayLock);
 }
 
 
@@ -1685,6 +1777,8 @@ vac_update_datfrozenxid(void)
 	bool		dirty = false;
 	ScanKeyData key[1];
 	void	   *inplace_state;
+	TransactionId min_global_temp_frozenxid;
+	MultiXactId min_global_temp_minmxid;
 
 	/*
 	 * Restrict this task to one backend per database.  This avoids race
@@ -1739,10 +1833,17 @@ vac_update_datfrozenxid(void)
 		/*
 		 * Only consider relations able to hold unfrozen XIDs (anything else
 		 * should have InvalidTransactionId in relfrozenxid anyway).
+		 *
+		 * We exclude global temporary relations here too because, although
+		 * they can hold unfrozen XIDs, their relfrozenxid and relminmxid
+		 * values are kept in memory, instead of in pg_class, and those values
+		 * contribute to gtt_frozenxid and gtt_minmxid, which we account for
+		 * below.
 		 */
-		if (classForm->relkind != RELKIND_RELATION &&
-			classForm->relkind != RELKIND_MATVIEW &&
-			classForm->relkind != RELKIND_TOASTVALUE)
+		if ((classForm->relkind != RELKIND_RELATION &&
+			 classForm->relkind != RELKIND_MATVIEW &&
+			 classForm->relkind != RELKIND_TOASTVALUE) ||
+			classForm->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
 		{
 			Assert(!TransactionIdIsValid(relfrozenxid));
 			Assert(!MultiXactIdIsValid(relminmxid));
@@ -1798,6 +1899,31 @@ vac_update_datfrozenxid(void)
 	/* we're done with pg_class */
 	systable_endscan(scan);
 	table_close(relation, AccessShareLock);
+
+	/*
+	 * Account for gtt_frozenxid and gtt_minmxid from all backends connected
+	 * to our database.  This amounts to min(gtr_info.relfrozenxid) and
+	 * min(gtr_info.relminmxid) over all those backends.
+	 */
+	vac_get_min_global_temp_frozenxids(&min_global_temp_frozenxid, &min_global_temp_minmxid);
+
+	if (TransactionIdIsValid(min_global_temp_frozenxid))
+	{
+		Assert(TransactionIdIsNormal(min_global_temp_frozenxid));
+
+		if (TransactionIdPrecedes(lastSaneFrozenXid, min_global_temp_frozenxid))
+			bogus = true;
+		else if (TransactionIdPrecedes(min_global_temp_frozenxid, newFrozenXid))
+			newFrozenXid = min_global_temp_frozenxid;
+	}
+
+	if (MultiXactIdIsValid(min_global_temp_minmxid))
+	{
+		if (MultiXactIdPrecedes(lastSaneMinMulti, min_global_temp_minmxid))
+			bogus = true;
+		else if (MultiXactIdPrecedes(min_global_temp_minmxid, newMinMulti))
+			newMinMulti = min_global_temp_minmxid;
+	}
 
 	/* chicken out if bogus data found */
 	if (bogus)
@@ -2145,6 +2271,14 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 	lmode = (params.options & VACOPT_FULL) ?
 		AccessExclusiveLock : ShareUpdateExclusiveLock;
 
+	/*
+	 * VACUUM FULL is not supported for global temporary tables (see below),
+	 * so don't take AccessExclusiveLock on them, which would needlessly block
+	 * other sessions.
+	 */
+	if (lmode == AccessExclusiveLock && rel_is_global_temp(relid))
+		lmode = ShareUpdateExclusiveLock;
+
 	/* open the relation and get the appropriate lock on it */
 	rel = vacuum_open_relation(relid, relation, params.options,
 							   params.log_vacuum_min_duration >= 0, lmode);
@@ -2155,6 +2289,43 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 		PopActiveSnapshot();
 		CommitTransactionCommand();
 		return false;
+	}
+
+	if (RelationIsGlobalTemp(rel))
+	{
+		/*
+		 * VACUUM FULL is not supported for global temporary relations yet.
+		 * Skip them, with a warning if the relation was explicitly named.
+		 */
+		if (params.options & VACOPT_FULL)
+		{
+			if (relation != NULL)
+				ereport(WARNING,
+						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						errmsg("skipping \"%s\" --- VACUUM FULL is not supported for global temporary tables",
+							   RelationGetRelationName(rel)));
+			relation_close(rel, lmode);
+			PopActiveSnapshot();
+			CommitTransactionCommand();
+			/* It's OK to proceed with ANALYZE on this table */
+			return true;
+		}
+
+		/*
+		 * Silently ignore global temporary relations that have no data in
+		 * this session.  Trying to vacuum these would fail, since they have
+		 * no frozen XIDs.  Note that this captures all partitioned global
+		 * temporary tables, since they never have storage, and we handle this
+		 * the same as below.
+		 */
+		if (!GlobalTempRelationHasData(relid))
+		{
+			relation_close(rel, lmode);
+			PopActiveSnapshot();
+			CommitTransactionCommand();
+			/* It's OK to proceed with ANALYZE on this table */
+			return true;
+		}
 	}
 
 	/*
