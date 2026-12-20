@@ -1923,10 +1923,10 @@ GlobalVisHorizonKindForRel(Relation rel)
 	else if (IsCatalogRelation(rel) ||
 			 RelationIsAccessibleInLogicalDecoding(rel))
 		return VISHORIZON_CATALOG;
-	else if (!RELATION_IS_LOCAL(rel))
-		return VISHORIZON_DATA;
-	else
+	else if (RELATION_IS_LOCAL(rel) || RelationDataIsSessionLocal(rel))
 		return VISHORIZON_TEMP;
+	else
+		return VISHORIZON_DATA;
 }
 
 /*

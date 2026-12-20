@@ -108,6 +108,13 @@ TRUNCATE [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ 
   </para>
 
   <para>
+   <command>TRUNCATE</command> is not currently supported for global
+   temporary tables.  Use <command>DELETE</command> instead, or
+   <link linkend="sql-discard"><command>DISCARD GLOBAL TEMP</command></link>
+   to remove the current session's data from all global temporary tables.
+  </para>
+
+  <para>
    <command>TRUNCATE</command> acquires an <literal>ACCESS EXCLUSIVE</literal> lock on each
    table it operates on, which blocks all other concurrent operations
    on the table.  When <literal>RESTART IDENTITY</literal> is specified, any

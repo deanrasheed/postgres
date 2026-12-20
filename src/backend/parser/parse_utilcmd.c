@@ -502,6 +502,13 @@ generateSerialExtraStmts(CreateStmtContext *cxt, ColumnDef *column,
 	 * existing table, so we copy the persistence from there.
 	 */
 	seqpersistence = cxt->rel ? cxt->rel->rd_rel->relpersistence : cxt->relation->relpersistence;
+
+	/* Global temporary sequences are not supported yet */
+	if (seqpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("serial and identity columns are not supported in global temporary tables"),
+				parser_errposition(cxt->pstate, column->location));
 	if (loggedEl)
 	{
 		if (seqpersistence == RELPERSISTENCE_TEMP)

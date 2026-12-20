@@ -1171,7 +1171,7 @@ GetDefaultTablespace(char relpersistence, bool partitioned)
 	Oid			result;
 
 	/* The temp-table case is handled elsewhere */
-	if (relpersistence == RELPERSISTENCE_TEMP)
+	if (RELPERSISTENCE_IS_TEMP(relpersistence))
 	{
 		PrepareTempTablespaces();
 		return GetNextTempTableSpace();

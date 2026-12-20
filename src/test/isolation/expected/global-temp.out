@@ -1,0 +1,747 @@
+Parsed test spec with 2 sessions
+
+starting permutation: ins1 ins2 sel1 sel2 used1 used2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+
+starting permutation: insp1 insp2 selp1 selp2
+step insp1: INSERT INTO gtt_parted VALUES (1, 's1 p1'), (2, 's1 p2');
+step insp2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step selp1: SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key;
+tableoid|key|val  
+--------+---+-----
+gtt_p1  |  1|s1 p1
+gtt_p2  |  2|s1 p2
+(2 rows)
+
+step selp2: SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key;
+tableoid|key|val  
+--------+---+-----
+gtt_p1  |  1|s2 p1
+gtt_p2  |  2|s2 p2
+(2 rows)
+
+
+starting permutation: ins1 b2 ins2 sel1 sel2 c2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b2: BEGIN;
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+
+starting permutation: ins1 b2 ins2 sel1 sel2 r2 sel1 sel2 used2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b2: BEGIN;
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step r2: ROLLBACK;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|t       
+(2 rows)
+
+
+starting permutation: ins1 b2 sp2 ins2 sel1 sel2 rsp2 sel1 sel2 used2 r2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b2: BEGIN;
+step sp2: SAVEPOINT sp;
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step rsp2: ROLLBACK TO SAVEPOINT sp;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|t       
+(2 rows)
+
+step r2: ROLLBACK;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: ins1 b2 ins2 sp2 disc2 sel2 rsp2 sel1 sel2 r2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b2: BEGIN;
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step sp2: SAVEPOINT sp;
+step disc2: DISCARD GLOBAL TEMP;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step rsp2: ROLLBACK TO SAVEPOINT sp;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step r2: ROLLBACK;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: b1 b2 insd1 insd2 seld1 seld2 c1 seld1 seld2 c2 seld1 seld2
+step b1: BEGIN;
+step b2: BEGIN;
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step insd2: INSERT INTO gtt_delete VALUES (1, 's2');
+step seld1: SELECT * FROM gtt_delete;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step seld2: SELECT * FROM gtt_delete;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step c1: COMMIT;
+step seld1: SELECT * FROM gtt_delete;
+key|val
+---+---
+(0 rows)
+
+step seld2: SELECT * FROM gtt_delete;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step c2: COMMIT;
+step seld1: SELECT * FROM gtt_delete;
+key|val
+---+---
+(0 rows)
+
+step seld2: SELECT * FROM gtt_delete;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: insd1 b2 dropd2 ins1 c2 sel1 used1
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step b2: BEGIN;
+step dropd2: DROP TABLE gtt_delete;
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+
+starting permutation: insd1 b1 insd1 r1 b2 dropd2 ins1 c2 sel1 used1
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step b1: BEGIN;
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step r1: ROLLBACK;
+step b2: BEGIN;
+step dropd2: DROP TABLE gtt_delete;
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+
+starting permutation: insd1 b1 insd1 r1 b2 dropd2 ins1 r2 used1 sel1 used1
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step b1: BEGIN;
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step r1: ROLLBACK;
+step b2: BEGIN;
+step dropd2: DROP TABLE gtt_delete;
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step r2: ROLLBACK;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel                        |has_data
+---------------------------+--------
+gtt                        |t       
+gtt_delete                 |t       
+gtt_pkey                   |t       
+pg_toast.pg_toast_NNN      |f       
+pg_toast.pg_toast_NNN_index|t       
+(5 rows)
+
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel                        |has_data
+---------------------------+--------
+gtt                        |t       
+gtt_delete                 |f       
+gtt_pkey                   |t       
+pg_toast.pg_toast_NNN      |f       
+pg_toast.pg_toast_NNN_index|t       
+(5 rows)
+
+
+starting permutation: ins1 ins2 disc2 sel1 sel2 used2 ins2 disc1 sel1 sel2 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step disc2: DISCARD GLOBAL TEMP;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|t       
+(2 rows)
+
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step disc1: DISCARD GLOBAL TEMP;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|t       
+(2 rows)
+
+
+starting permutation: ins1 ins2 b1 disc1 sel2 ins2b c1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b1: BEGIN;
+step disc1: DISCARD GLOBAL TEMP;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step ins2b: INSERT INTO gtt VALUES (2, 's2');
+step c1: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+  2|s2 
+(2 rows)
+
+
+starting permutation: ins1 ins2 b1 disc1 b2 disc2 c2 c1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b1: BEGIN;
+step disc1: DISCARD GLOBAL TEMP;
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step c2: COMMIT;
+step c1: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: ins2 b2 disc2 alter1 used2 r2 sel2 ins2
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step alter1: ALTER TABLE gtt ALTER COLUMN val SET STATISTICS 10;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|f       
+(2 rows)
+
+step r2: ROLLBACK;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+ERROR:  duplicate key value violates unique constraint "gtt_pkey"
+
+starting permutation: ins2 b2 sp2 disc2 alter1 used2 rsp2 sel2 c2 sel2 ins2
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b2: BEGIN;
+step sp2: SAVEPOINT sp;
+step disc2: DISCARD GLOBAL TEMP;
+step alter1: ALTER TABLE gtt ALTER COLUMN val SET STATISTICS 10;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|f       
+(2 rows)
+
+step rsp2: ROLLBACK TO SAVEPOINT sp;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step c2: COMMIT;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+ERROR:  duplicate key value violates unique constraint "gtt_pkey"
+
+starting permutation: ins1 ins2 b1 analyze1 analyze2 c1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b1: BEGIN;
+step analyze1: ANALYZE gtt;
+step analyze2: ANALYZE gtt;
+step c1: COMMIT;
+
+starting permutation: ins1 b2 ins2 vacuum1 c2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b2: BEGIN;
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step vacuum1: VACUUM gtt;
+step c2: COMMIT;
+
+starting permutation: ins1 b2 ins2 analyze1 c2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b2: BEGIN;
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step analyze1: ANALYZE gtt;
+step c2: COMMIT;
+
+starting permutation: ins1 used1 drop2 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+step drop2: DROP TABLE gtt;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: ins1 used1 b1 drop2 used1 r1 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+step b1: BEGIN;
+step drop2: DROP TABLE gtt;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step r1: ROLLBACK;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: ins1 b1 used1 sp1 drop2 used1 rsp1 used1 r1 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b1: BEGIN;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+step sp1: SAVEPOINT sp;
+step drop2: DROP TABLE gtt;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step rsp1: ROLLBACK TO SAVEPOINT sp;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step r1: ROLLBACK;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: ins1 b1 sp1 drop2 used1 rel1 used1 c1 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b1: BEGIN;
+step sp1: SAVEPOINT sp;
+step drop2: DROP TABLE gtt;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step rel1: RELEASE SAVEPOINT sp;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step c1: COMMIT;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: ins1 b1 sel1 drop2 c1 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b1: BEGIN;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step drop2: DROP TABLE gtt; <waiting ...>
+step c1: COMMIT;
+step drop2: <... completed>
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: ins1 insd1 b1 sel1 dropd2 disc1 used1 c1 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step b1: BEGIN;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step dropd2: DROP TABLE gtt_delete;
+step disc1: DISCARD GLOBAL TEMP;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|f       
+(2 rows)
+
+step c1: COMMIT;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: ins1 b2 drop2 disc1 c2 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b2: BEGIN;
+step drop2: DROP TABLE gtt;
+step disc1: DISCARD GLOBAL TEMP; <waiting ...>
+step c2: COMMIT;
+step disc1: <... completed>
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: ins2 insd2 insp2 drop1 flood1 used2 selp2 insd2
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step insd2: INSERT INTO gtt_delete VALUES (1, 's2');
+step insp2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step drop1: DROP TABLE gtt;
+step flood1: 
+  -- Send enough invalidation messages to overflow the shared queue
+  DO $$
+  BEGIN
+    FOR i IN 1..100 LOOP
+      EXECUTE format('CREATE TABLE gtt_flood_%s (%s)', i,
+                     (SELECT string_agg('c' || x || ' int', ', ')
+                        FROM generate_series(1, 100) x));
+      EXECUTE format('DROP TABLE gtt_flood_%s', i);
+    END LOOP;
+  END;
+  $$;
+
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel                        |has_data
+---------------------------+--------
+gtt_delete                 |f       
+gtt_p1                     |t       
+gtt_p1_pkey                |t       
+gtt_p2                     |t       
+gtt_p2_pkey                |t       
+gtt_parted                 |f       
+pg_toast.pg_toast_NNN      |f       
+pg_toast.pg_toast_NNN_index|t       
+(8 rows)
+
+step selp2: SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key;
+tableoid|key|val  
+--------+---+-----
+gtt_p1  |  1|s2 p1
+gtt_p2  |  2|s2 p2
+(2 rows)
+
+step insd2: INSERT INTO gtt_delete VALUES (1, 's2');
+
+starting permutation: ins1 b1 sp1 drop1 rsp1 sel1 sp1 drop1 rel1 used1 r1 sel1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b1: BEGIN;
+step sp1: SAVEPOINT sp;
+step drop1: DROP TABLE gtt;
+step rsp1: ROLLBACK TO SAVEPOINT sp;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step sp1: SAVEPOINT sp;
+step drop1: DROP TABLE gtt;
+step rel1: RELEASE SAVEPOINT sp;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step r1: ROLLBACK;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+
+starting permutation: ins1 b1 sp1 drop1 rel1 c1 used1
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step b1: BEGIN;
+step sp1: SAVEPOINT sp;
+step drop1: DROP TABLE gtt;
+step rel1: RELEASE SAVEPOINT sp;
+step c1: COMMIT;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+
+starting permutation: create1 drop2_2 b1 prep1 cprep1
+step create1: CREATE GLOBAL TEMP TABLE gtt2 (a int);
+step drop2_2: DROP TABLE gtt2;
+step b1: BEGIN;
+step prep1: PREPARE TRANSACTION 'gtt';
+step cprep1: COMMIT PREPARED 'gtt';
+
+starting permutation: create1 b1 drop2_2 prep1 cprep1
+step create1: CREATE GLOBAL TEMP TABLE gtt2 (a int);
+step b1: BEGIN;
+step drop2_2: DROP TABLE gtt2;
+step prep1: PREPARE TRANSACTION 'gtt';
+step cprep1: COMMIT PREPARED 'gtt';
+
+starting permutation: create1 b1 drop2_2 sel1 prep1
+step create1: CREATE GLOBAL TEMP TABLE gtt2 (a int);
+step b1: BEGIN;
+step drop2_2: DROP TABLE gtt2;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step prep1: PREPARE TRANSACTION 'gtt';
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+
+starting permutation: create1 b1 drop2_1 prep1
+step create1: CREATE GLOBAL TEMP TABLE gtt2 (a int);
+step b1: BEGIN;
+step drop2_1: DROP TABLE gtt2;
+step prep1: PREPARE TRANSACTION 'gtt';
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects

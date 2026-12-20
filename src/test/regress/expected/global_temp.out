@@ -1,0 +1,3607 @@
+--
+-- GLOBAL TEMP
+--
+-- Each section below creates the objects it needs and drops them at the end,
+-- so that sections do not depend on one another.  Tests that need more than
+-- one session are in src/test/isolation/specs/global-temp*.spec.
+--
+CREATE ROLE regress_global_temp_user;
+CREATE SCHEMA global_temp_tests AUTHORIZATION regress_global_temp_user;
+GRANT USAGE ON SCHEMA global_temp_tests TO PUBLIC;
+SET search_path = global_temp_tests;
+GRANT CREATE ON DATABASE regression TO regress_global_temp_user;
+SET allow_in_place_tablespaces = true;
+CREATE TABLESPACE regress_global_temp_tblspc LOCATION '';
+GRANT CREATE ON TABLESPACE regress_global_temp_tblspc TO regress_global_temp_user;
+RESET allow_in_place_tablespaces;
+-- Helper functions, used throughout
+-- Session-local state of global temporary relations: whether they have been
+-- initialized in this session, whether they have data, and whether they are
+-- using their default relfilenode (from pg_class) or a new one
+CREATE FUNCTION gtt_state(VARIADIC rels regclass[])
+RETURNS TABLE (rel regclass, initialized bool, has_data bool, relfilenode text)
+LANGUAGE sql AS
+$$
+  SELECT c.oid::regclass, t.relfilenode IS NOT NULL, t.has_data,
+         CASE WHEN t.relfilenode IS NULL THEN NULL
+              WHEN t.relfilenode = c.relfilenode THEN 'default'
+              ELSE 'new' END
+    FROM unnest(rels) WITH ORDINALITY u(r, n)
+         JOIN pg_class c ON c.oid = u.r
+         LEFT JOIN LATERAL pg_global_temp_relation_info(c.oid) t ON true
+   ORDER BY u.n
+$$;
+-- Global (pg_class) and session-local relation stats
+CREATE FUNCTION gtt_stats(VARIADIC rels regclass[])
+RETURNS TABLE (rel regclass,
+               global_relpages int, global_reltuples real,
+               local_relpages text, local_reltuples real)
+LANGUAGE sql AS
+$$
+  SELECT c.oid::regclass, c.relpages, c.reltuples,
+         CASE WHEN t.relpages > 0 THEN 'non-zero' ELSE t.relpages::text END,
+         t.reltuples
+    FROM unnest(rels) WITH ORDINALITY u(r, n)
+         JOIN pg_class c ON c.oid = u.r
+         LEFT JOIN LATERAL pg_global_temp_relation_info(c.oid) t ON true
+   ORDER BY u.n
+$$;
+-- Planner's row estimate for a query
+CREATE FUNCTION row_estimate(query text) RETURNS int
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  line text;
+BEGIN
+  FOR line IN EXECUTE format('EXPLAIN %s', query)
+  LOOP
+    RETURN (regexp_match(line, 'rows=(\d*)'))[1]::int;
+  END LOOP;
+END;
+$$;
+-- This session's advertised global temp frozen XIDs, relative to the oldest
+-- values over its global temporary relations (should both be 0)
+CREATE FUNCTION frozen_xids_check(OUT xid_diff int, OUT mxid_diff int)
+LANGUAGE sql AS
+$$
+  SELECT age(a.global_temp_frozenxid) -
+           (SELECT max(age(t.relfrozenxid))
+              FROM pg_class c, LATERAL pg_global_temp_relation_info(c.oid) t
+             WHERE c.relpersistence = 'g' AND t.relfrozenxid != 0),
+         mxid_age(a.global_temp_minmxid) -
+           (SELECT max(mxid_age(t.relminmxid))
+              FROM pg_class c, LATERAL pg_global_temp_relation_info(c.oid) t
+             WHERE c.relpersistence = 'g' AND t.relminmxid != 0)
+    FROM pg_stat_activity a
+   WHERE a.pid = pg_backend_pid()
+$$;
+GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA global_temp_tests TO PUBLIC;
+SET ROLE regress_global_temp_user;
+--
+-- Creating global temporary tables
+--
+-- Valid syntax variants
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+CREATE GLOBAL TEMPORARY TABLE gtt2 (a int) ON COMMIT PRESERVE ROWS;
+CREATE GLOBAL TEMP TABLE gtt3 (a int) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt4 (LIKE gtt1 INCLUDING ALL);
+CREATE GLOBAL TEMP TABLE gtt5 (a int) WITH (fillfactor = 50);
+CREATE GLOBAL TEMP TABLE gtt6 AS SELECT 1 AS a;
+SELECT 1 AS a INTO GLOBAL TEMP gtt7;
+SELECT 1 AS a INTO GLOBAL TEMPORARY TABLE gtt8;
+CREATE SCHEMA global_temp_xxx CREATE GLOBAL TEMP TABLE gtt9 (a int);
+-- All the relations (including indexes and TOAST relations) are global
+-- temporary
+SELECT regexp_replace(c.relname, '^pg_toast_\d+', 'pg_toast_NNN') AS relname,
+       c.relkind, c.relpersistence, c.reloncommit,
+       c.relfilenode = c.oid AS default_relfilenode
+  FROM pg_class c
+ WHERE c.relnamespace IN ('global_temp_tests'::regnamespace,
+                          'global_temp_xxx'::regnamespace)
+    OR c.oid IN (SELECT reltoastrelid FROM pg_class
+                  WHERE relname = 'gtt1'
+                    AND relnamespace = 'global_temp_tests'::regnamespace)
+ ORDER BY 1;
+   relname    | relkind | relpersistence | reloncommit | default_relfilenode 
+--------------+---------+----------------+-------------+---------------------
+ gtt1         | r       | g              | n           | t
+ gtt1_pkey    | i       | g              | n           | t
+ gtt2         | r       | g              | p           | t
+ gtt3         | r       | g              | d           | t
+ gtt4         | r       | g              | n           | t
+ gtt4_pkey    | i       | g              | n           | t
+ gtt5         | r       | g              | n           | t
+ gtt6         | r       | g              | n           | t
+ gtt7         | r       | g              | n           | t
+ gtt8         | r       | g              | n           | t
+ gtt9         | r       | g              | n           | t
+ pg_toast_NNN | t       | g              | n           | t
+(12 rows)
+
+-- They are initialized in the session that created them, but not in other
+-- sessions
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt2', 'gtt6');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | t           | t        | default
+ gtt2      | t           | f        | default
+ gtt6      | t           | t        | default
+(4 rows)
+
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM pg_global_temp_relations();
+ oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+(0 rows)
+
+\d gtt1
+  Global temporary table "global_temp_tests.gtt1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+ b      | text    |           |          | 
+Indexes:
+    "gtt1_pkey" PRIMARY KEY, btree (a)
+
+\d+ gtt3
+                     Global temporary table "global_temp_tests.gtt3"
+ Column |  Type   | Collation | Nullable | Default | Storage | Stats target | Description 
+--------+---------+-----------+----------+---------+---------+--------------+-------------
+ a      | integer |           |          |         | plain   |              | 
+On-commit action: DELETE ROWS
+
+\dt+ global_temp_*.gtt*
+                                              List of tables
+      Schema       | Name | Type  |          Owner           |   Persistence    |    Size    | Description 
+-------------------+------+-------+--------------------------+------------------+------------+-------------
+ global_temp_tests | gtt1 | table | regress_global_temp_user | global temporary | 8192 bytes | 
+ global_temp_tests | gtt2 | table | regress_global_temp_user | global temporary | 0 bytes    | 
+ global_temp_tests | gtt3 | table | regress_global_temp_user | global temporary | 0 bytes    | 
+ global_temp_tests | gtt4 | table | regress_global_temp_user | global temporary | 8192 bytes | 
+ global_temp_tests | gtt5 | table | regress_global_temp_user | global temporary | 0 bytes    | 
+ global_temp_tests | gtt6 | table | regress_global_temp_user | global temporary | 0 bytes    | 
+ global_temp_tests | gtt7 | table | regress_global_temp_user | global temporary | 0 bytes    | 
+ global_temp_tests | gtt8 | table | regress_global_temp_user | global temporary | 0 bytes    | 
+ global_temp_xxx   | gtt9 | table | regress_global_temp_user | global temporary | 0 bytes    | 
+(9 rows)
+
+SELECT table_schema, table_name, table_type
+  FROM information_schema.tables
+ WHERE table_schema IN ('global_temp_tests', 'global_temp_xxx')
+ ORDER BY table_name;
+   table_schema    | table_name |    table_type    
+-------------------+------------+------------------
+ global_temp_tests | gtt1       | GLOBAL TEMPORARY
+ global_temp_tests | gtt2       | GLOBAL TEMPORARY
+ global_temp_tests | gtt3       | GLOBAL TEMPORARY
+ global_temp_tests | gtt4       | GLOBAL TEMPORARY
+ global_temp_tests | gtt5       | GLOBAL TEMPORARY
+ global_temp_tests | gtt6       | GLOBAL TEMPORARY
+ global_temp_tests | gtt7       | GLOBAL TEMPORARY
+ global_temp_tests | gtt8       | GLOBAL TEMPORARY
+ global_temp_xxx   | gtt9       | GLOBAL TEMPORARY
+(9 rows)
+
+DROP TABLE gtt1, gtt2, gtt3, gtt4, gtt5, gtt6, gtt7, gtt8;
+DROP SCHEMA global_temp_xxx CASCADE;
+NOTICE:  drop cascades to table global_temp_xxx.gtt9
+-- Invalid cases
+CREATE GLOBAL TEMP TABLE pg_temp.gtt1 (a int); -- fail
+ERROR:  cannot create global temporary relation in temporary schema
+LINE 1: CREATE GLOBAL TEMP TABLE pg_temp.gtt1 (a int);
+                                 ^
+CREATE GLOBAL TEMP TABLE gtt1 (a int) ON COMMIT DROP; -- fail
+ERROR:  ON COMMIT DROP cannot be used on global temporary tables
+CREATE TEMP TABLE global_temp_tests.lt1 (a int); -- fail
+ERROR:  cannot create local temporary relation in non-temporary schema
+LINE 1: CREATE TEMP TABLE global_temp_tests.lt1 (a int);
+                          ^
+CREATE GLOBAL TEMP VIEW gtt_view AS SELECT 1; -- fail
+ERROR:  views cannot be global temporary because they do not have storage
+CREATE GLOBAL TEMP SEQUENCE gtt_seq; -- fail
+ERROR:  global temporary sequences are not supported
+CREATE GLOBAL TEMP TABLE gtt1 (a serial); -- fail
+ERROR:  serial and identity columns are not supported in global temporary tables
+LINE 1: CREATE GLOBAL TEMP TABLE gtt1 (a serial);
+                                       ^
+CREATE GLOBAL TEMP TABLE gtt1 (a int GENERATED ALWAYS AS IDENTITY); -- fail
+ERROR:  serial and identity columns are not supported in global temporary tables
+LINE 1: CREATE GLOBAL TEMP TABLE gtt1 (a int GENERATED ALWAYS AS IDE...
+                                       ^
+CREATE GLOBAL TEMP TABLE gtt1 (a int GENERATED BY DEFAULT AS IDENTITY); -- fail
+ERROR:  serial and identity columns are not supported in global temporary tables
+LINE 1: CREATE GLOBAL TEMP TABLE gtt1 (a int GENERATED BY DEFAULT AS...
+                                       ^
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+ALTER TABLE gtt1 ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY; -- fail
+ERROR:  serial and identity columns are not supported in global temporary tables
+LINE 1: ALTER TABLE gtt1 ALTER COLUMN a ADD GENERATED ALWAYS AS IDEN...
+        ^
+ALTER TABLE gtt1 ADD COLUMN b serial; -- fail
+ERROR:  serial and identity columns are not supported in global temporary tables
+LINE 1: ALTER TABLE gtt1 ADD COLUMN b serial;
+                                    ^
+DROP TABLE gtt1;
+--
+-- Data is session-local
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+INSERT INTO gtt1 VALUES (1, 'one'), (2, 'two');
+COPY gtt1 FROM stdin;
+-- TOAST values
+INSERT INTO gtt1 SELECT 4, string_agg(md5(x::text), '') FROM generate_series(1, 500) x;
+SELECT a, length(b) FROM gtt1 ORDER BY a;
+ a | length 
+---+--------
+ 1 |      3
+ 2 |      3
+ 3 |      5
+ 4 |  16000
+(4 rows)
+
+UPDATE gtt1 SET b = b || 'x' WHERE a = 4;
+SELECT a, length(b) FROM gtt1 ORDER BY a;
+ a | length 
+---+--------
+ 1 |      3
+ 2 |      3
+ 3 |      5
+ 4 |  16001
+(4 rows)
+
+-- Storage is session-local too
+SELECT pg_relation_size('gtt1') > 0 AS has_size,
+       pg_total_relation_size('gtt1') > pg_relation_size('gtt1') AS has_extra,
+       pg_relation_filepath('gtt1') ~ '^base/\d+/t\d+_\d+$' AS local_path,
+       pg_relation_filenode('gtt1') = (SELECT relfilenode
+                                         FROM pg_global_temp_relation_info('gtt1')) AS local_filenode;
+ has_size | has_extra | local_path | local_filenode 
+----------+-----------+------------+----------------
+ t        | t         | t          | t
+(1 row)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+-- A new session starts with an empty table
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | f           |          | 
+ gtt1_pkey | f           |          | 
+(2 rows)
+
+SELECT pg_relation_size('gtt1');
+ pg_relation_size 
+------------------
+                0
+(1 row)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey'); -- initialized (but not its index)
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | f           |          | 
+(2 rows)
+
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+INSERT INTO gtt1 VALUES (1, 'new one');
+SELECT * FROM gtt1;
+ a |    b    
+---+---------
+ 1 | new one
+(1 row)
+
+DROP TABLE gtt1;
+-- Global temporary tables are never scanned in parallel, and a parallel
+-- worker can open a relation, but not initialize it.  Functions that return
+-- the size of a relation are parallel unsafe, since they need its storage.
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+CREATE TABLE perm1 (a int);
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SET debug_parallel_query = on;
+EXPLAIN (COSTS OFF) SELECT * FROM perm1;
+       QUERY PLAN        
+-------------------------
+ Gather
+   Workers Planned: 1
+   Single Copy: true
+   ->  Seq Scan on perm1
+(4 rows)
+
+EXPLAIN (COSTS OFF) SELECT * FROM gtt1;
+    QUERY PLAN    
+------------------
+ Seq Scan on gtt1
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT pg_relation_is_updatable('gtt1', false);
+      QUERY PLAN      
+----------------------
+ Gather
+   Workers Planned: 1
+   Single Copy: true
+   ->  Result
+(4 rows)
+
+SELECT pg_relation_is_updatable('gtt1', false);
+ pg_relation_is_updatable 
+--------------------------
+                       28
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT pg_table_size('gtt1');
+ QUERY PLAN 
+------------
+ Result
+(1 row)
+
+RESET debug_parallel_query;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | f        | default
+(1 row)
+
+DROP TABLE gtt1, perm1;
+--
+-- Session-local storage and has_data tracking
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+-- Initialization in a transaction that rolls back is undone, but the table
+-- is reinitialized on next use
+BEGIN;
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+ROLLBACK;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | f           |          | 
+ gtt1_pkey | f           |          | 
+(2 rows)
+
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey'); -- index storage is never empty
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+-- Likewise for a subtransaction
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+BEGIN;
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | t        | default
+(1 row)
+
+ROLLBACK TO sp;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | f           |          | 
+(1 row)
+
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (1);
+RELEASE sp;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | t        | default
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | t        | default
+(1 row)
+
+SELECT * FROM gtt1;
+ a 
+---
+ 1
+(1 row)
+
+-- Rolling back an insert doesn't truncate the storage, so has_data remains
+-- set
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+BEGIN;
+INSERT INTO gtt1 VALUES (1);
+ROLLBACK;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | t        | default
+(1 row)
+
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+-- VACUUM truncating the table to zero size clears it
+VACUUM gtt1;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+INSERT INTO gtt1 VALUES (1);
+DELETE FROM gtt1;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | t        | default
+(1 row)
+
+VACUUM gtt1;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | f        | default
+(1 row)
+
+-- Data inserted in a released subtransaction is kept if the outer
+-- transaction commits
+BEGIN;
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (2);
+RELEASE sp;
+COMMIT;
+SELECT * FROM gtt_state('gtt1');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt1 | t           | t        | default
+(1 row)
+
+SELECT * FROM gtt1;
+ a 
+---
+ 2
+(1 row)
+
+DROP TABLE gtt1;
+--
+-- An index first opened after its table lasts for as long as the table's
+-- storage.  If the index was instead reinitialized after a rollback, it would
+-- be marked as invalid, since the table is no longer empty (it contains dead
+-- tuples), and uniqueness would not be enforced.
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text STORAGE EXTERNAL);
+CREATE GLOBAL TEMP TABLE gtt2 (a int REFERENCES gtt1);
+-- Table opened in an earlier transaction, index opened in a transaction that
+-- rolls back
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT pg_relation_size('gtt1'); -- opens the table, but not the index
+ pg_relation_size 
+------------------
+                0
+(1 row)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | f           |          | 
+(2 rows)
+
+BEGIN;
+INSERT INTO gtt1 VALUES (1, repeat('x', 10000));
+ROLLBACK;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+SELECT * FROM pg_global_temp_index_info('gtt1_pkey');
+ indisvalid | indisready 
+------------+------------
+ t          | t
+(1 row)
+
+INSERT INTO gtt1 VALUES (1, repeat('y', 10000));
+INSERT INTO gtt1 VALUES (1, 'z'); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(1) already exists.
+INSERT INTO gtt1 VALUES (1, 'z') ON CONFLICT (a) DO NOTHING;
+INSERT INTO gtt2 VALUES (1);
+SELECT a, length(b), left(b, 1) FROM gtt1;
+ a | length | left 
+---+--------+------
+ 1 |  10000 | y
+(1 row)
+
+-- Likewise for an exception block
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+CREATE FUNCTION gtt1_insert(x int) RETURNS text LANGUAGE plpgsql AS
+$$
+DECLARE
+  r gtt1%ROWTYPE;
+BEGIN
+  r.a := x;
+  INSERT INTO gtt1 SELECT r.*;
+  IF x < 0 THEN
+    RAISE EXCEPTION 'negative';
+  END IF;
+  RETURN 'inserted';
+EXCEPTION WHEN raise_exception OR unique_violation THEN
+  RETURN SQLERRM;
+END
+$$;
+SELECT gtt1_insert(-1);
+ gtt1_insert 
+-------------
+ negative
+(1 row)
+
+SELECT gtt1_insert(1);
+ gtt1_insert 
+-------------
+ inserted
+(1 row)
+
+SELECT gtt1_insert(1);
+                        gtt1_insert                         
+------------------------------------------------------------
+ duplicate key value violates unique constraint "gtt1_pkey"
+(1 row)
+
+SELECT gtt1_insert(-1);
+ gtt1_insert 
+-------------
+ negative
+(1 row)
+
+SELECT gtt1_insert(-1);
+ gtt1_insert 
+-------------
+ negative
+(1 row)
+
+SELECT * FROM gtt1;
+ a | b 
+---+---
+ 1 | 
+(1 row)
+
+DROP FUNCTION gtt1_insert;
+-- Table opened in an outer (sub)transaction
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+BEGIN;
+SAVEPOINT sp1;
+SELECT pg_relation_size('gtt1');
+ pg_relation_size 
+------------------
+                0
+(1 row)
+
+SAVEPOINT sp2;
+SAVEPOINT sp3;
+INSERT INTO gtt1 VALUES (1);
+RELEASE sp3;
+ROLLBACK TO sp2;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+SELECT * FROM pg_global_temp_index_info('gtt1_pkey');
+ indisvalid | indisready 
+------------+------------
+ t          | t
+(1 row)
+
+INSERT INTO gtt1 VALUES (1);
+SAVEPOINT sp3;
+INSERT INTO gtt1 VALUES (1); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(1) already exists.
+ROLLBACK TO sp1; -- undoes initialization of both the table and the index
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | f           |          | 
+ gtt1_pkey | f           |          | 
+(2 rows)
+
+INSERT INTO gtt1 VALUES (1);
+COMMIT;
+INSERT INTO gtt1 VALUES (1); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(1) already exists.
+SELECT * FROM gtt1;
+ a | b 
+---+---
+ 1 | 
+(1 row)
+
+-- Table reopened after DISCARD in the same transaction
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT pg_relation_size('gtt1');
+ pg_relation_size 
+------------------
+                0
+(1 row)
+
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (2);
+ROLLBACK TO sp;
+SELECT * FROM pg_global_temp_index_info('gtt1_pkey');
+ indisvalid | indisready 
+------------+------------
+ t          | t
+(1 row)
+
+INSERT INTO gtt1 VALUES (2);
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (2); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(2) already exists.
+ROLLBACK TO sp;
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = off;
+SELECT * FROM gtt1 WHERE a = 2;
+ a | b 
+---+---
+ 2 | 
+(1 row)
+
+ROLLBACK;
+INSERT INTO gtt1 VALUES (1); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(1) already exists.
+SELECT * FROM gtt1;
+ a | b 
+---+---
+ 1 | 
+(1 row)
+
+-- Index opened before its table.  If a rollback deletes the table's storage,
+-- it must also delete the index's storage, which might contain entries that
+-- would otherwise point to unrelated rows added to the table later.
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT pg_relation_size('gtt1_pkey') > 0 AS index_opened;
+ index_opened 
+--------------
+ t
+(1 row)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | f           |          | 
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+BEGIN;
+INSERT INTO gtt1 VALUES (1), (2), (3);
+ROLLBACK;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | f           |          | 
+ gtt1_pkey | t           | f        | default
+(2 rows)
+
+INSERT INTO gtt1 VALUES (4);
+INSERT INTO gtt1 VALUES (2);
+INSERT INTO gtt1 VALUES (2); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(2) already exists.
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+SELECT a FROM gtt1 WHERE a = 1;
+ a 
+---
+(0 rows)
+
+SELECT a FROM gtt1 WHERE a > 0;
+ a 
+---
+ 2
+ 4
+(2 rows)
+
+-- Likewise in subtransactions, after DISCARD
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT pg_relation_size('gtt1_pkey') > 0 AS index_opened;
+ index_opened 
+--------------
+ t
+(1 row)
+
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (1), (2), (3);
+ROLLBACK TO sp;
+INSERT INTO gtt1 VALUES (5), (3);
+SELECT a FROM gtt1 WHERE a > 0;
+ a 
+---
+ 3
+ 5
+(2 rows)
+
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (3); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(3) already exists.
+ROLLBACK TO sp;
+COMMIT;
+SELECT a FROM gtt1 WHERE a > 0;
+ a 
+---
+ 3
+ 5
+(2 rows)
+
+DROP TABLE gtt2, gtt1;
+-- Partitioned table (which has no storage) first opened in a transaction that
+-- rolls back
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+BEGIN;
+INSERT INTO gtt1 VALUES (1);
+ROLLBACK;
+INSERT INTO gtt1 VALUES (1);
+ANALYZE gtt1;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_p1', 'gtt1_p1_pkey');
+     rel      | initialized | has_data | relfilenode 
+--------------+-------------+----------+-------------
+ gtt1         | t           | f        | default
+ gtt1_pkey    | f           |          | 
+ gtt1_p1      | t           | t        | default
+ gtt1_p1_pkey | t           | t        | default
+(4 rows)
+
+DROP TABLE gtt1;
+-- Using many global temporary tables in one transaction or subtransaction
+-- (more than the end-of-transaction lists can hold)
+DO $$
+BEGIN
+  FOR i IN 1..40 LOOP
+    EXECUTE format('CREATE GLOBAL TEMP TABLE gtt_many_%s (a int)', i);
+  END LOOP;
+END
+$$;
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+CREATE FUNCTION gtt_many_insert() RETURNS void
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  FOR i IN 1..40 LOOP
+    EXECUTE format('INSERT INTO gtt_many_%s VALUES (%s)', i, i);
+  END LOOP;
+END
+$$;
+CREATE FUNCTION gtt_many_count(OUT initialized int, OUT has_data int, OUT nrows int)
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  n int;
+BEGIN
+  initialized := 0;
+  has_data := 0;
+  nrows := 0;
+  FOR i IN 1..40 LOOP
+    IF (SELECT t.relfilenode IS NOT NULL
+          FROM pg_global_temp_relation_info(format('gtt_many_%s', i)::regclass) t) THEN
+      initialized := initialized + 1;
+    END IF;
+    IF (SELECT t.has_data
+          FROM pg_global_temp_relation_info(format('gtt_many_%s', i)::regclass) t) THEN
+      has_data := has_data + 1;
+    END IF;
+  END LOOP;
+  -- Note: counting rows initializes the tables
+  FOR i IN 1..40 LOOP
+    EXECUTE format('SELECT count(*) FROM gtt_many_%s', i) INTO n;
+    nrows := nrows + n;
+  END LOOP;
+END
+$$;
+BEGIN;
+SELECT gtt_many_insert();
+ gtt_many_insert 
+-----------------
+ 
+(1 row)
+
+ROLLBACK;
+SELECT * FROM gtt_many_count();
+ initialized | has_data | nrows 
+-------------+----------+-------
+           0 |        0 |     0
+(1 row)
+
+DISCARD GLOBAL TEMP;
+BEGIN;
+SAVEPOINT sp;
+SELECT gtt_many_insert();
+ gtt_many_insert 
+-----------------
+ 
+(1 row)
+
+ROLLBACK TO sp;
+SAVEPOINT sp;
+SELECT gtt_many_insert();
+ gtt_many_insert 
+-----------------
+ 
+(1 row)
+
+RELEASE sp;
+COMMIT;
+SELECT * FROM gtt_many_count();
+ initialized | has_data | nrows 
+-------------+----------+-------
+          40 |       40 |    40
+(1 row)
+
+BEGIN;
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP;
+ROLLBACK TO sp;
+COMMIT;
+SELECT * FROM gtt_many_count();
+ initialized | has_data | nrows 
+-------------+----------+-------
+          40 |       40 |    40
+(1 row)
+
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_many_count();
+ initialized | has_data | nrows 
+-------------+----------+-------
+           0 |        0 |     0
+(1 row)
+
+DROP FUNCTION gtt_many_insert(), gtt_many_count();
+DO $$
+BEGIN
+  FOR i IN 1..40 LOOP
+    EXECUTE format('DROP TABLE gtt_many_%s', i);
+  END LOOP;
+END
+$$;
+--
+-- Transactional CREATE and DROP
+--
+BEGIN;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+ROLLBACK;
+SELECT * FROM pg_global_temp_relations();
+ oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+(0 rows)
+
+BEGIN;
+SAVEPOINT sp;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
+INSERT INTO gtt1 VALUES (1);
+ROLLBACK TO sp;
+SELECT * FROM pg_global_temp_relations();
+ oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+(0 rows)
+
+SAVEPOINT sp;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
+INSERT INTO gtt1 VALUES (1);
+RELEASE sp;
+COMMIT;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+SELECT * FROM gtt1;
+ a 
+---
+ 1
+(1 row)
+
+-- DROP rolled back keeps the data
+BEGIN;
+DROP TABLE gtt1;
+SELECT count(*) FROM pg_global_temp_relations();
+ count 
+-------
+     0
+(1 row)
+
+ROLLBACK;
+SELECT * FROM gtt1;
+ a 
+---
+ 1
+(1 row)
+
+BEGIN;
+SAVEPOINT sp;
+DROP TABLE gtt1;
+ROLLBACK TO sp;
+INSERT INTO gtt1 VALUES (2);
+SAVEPOINT sp;
+DROP TABLE gtt1;
+RELEASE sp;
+ROLLBACK;
+SELECT * FROM gtt1;
+ a 
+---
+ 1
+(1 row)
+
+-- DROP really drops
+BEGIN;
+SAVEPOINT sp;
+DROP TABLE gtt1;
+RELEASE sp;
+COMMIT;
+SELECT * FROM pg_global_temp_relations();
+ oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+(0 rows)
+
+-- CREATE and DROP in the same (sub)transaction
+BEGIN;
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 VALUES (1);
+SAVEPOINT sp;
+DROP TABLE gtt1;
+ROLLBACK TO sp;
+SELECT * FROM gtt1;
+ a 
+---
+ 1
+(1 row)
+
+DROP TABLE gtt1;
+COMMIT;
+SELECT * FROM pg_global_temp_relations();
+ oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+(0 rows)
+
+-- Session-local info is not available for relations dropped in the current
+-- transaction
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
+INSERT INTO gtt1 VALUES (1);
+BEGIN;
+DROP TABLE gtt1;
+SELECT * FROM pg_global_temp_relations();
+ oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+(0 rows)
+
+ROLLBACK;
+BEGIN;
+CREATE TEMP TABLE oids AS
+  SELECT 'gtt1'::regclass::oid AS tbl, 'gtt1_pkey'::regclass::oid AS idx;
+DROP TABLE gtt1;
+SELECT t.* FROM oids, pg_global_temp_relation_info(tbl) t;
+ relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+             |               |          |           |               |              |              |            | 
+(1 row)
+
+SELECT t.* FROM oids, pg_global_temp_index_info(idx) t;
+ indisvalid | indisready 
+------------+------------
+            | 
+(1 row)
+
+ROLLBACK;
+DROP TABLE gtt1;
+--
+-- ON COMMIT DELETE ROWS
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt2 (a int) ON COMMIT PRESERVE ROWS;
+BEGIN;
+INSERT INTO gtt1 SELECT x, repeat(md5(x::text), 100) FROM generate_series(1, 10) x;
+INSERT INTO gtt2 VALUES (1);
+SELECT count(*) FROM gtt1;
+ count 
+-------
+    10
+(1 row)
+
+COMMIT;
+SELECT count(*) FROM gtt1;
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM gtt2;
+ count 
+-------
+     1
+(1 row)
+
+-- (the table is truncated, so it no longer has data, but an index is never
+-- empty, because it has a metapage)
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | f        | default
+ gtt1_pkey | t           | t        | default
+(2 rows)
+
+-- rows inserted outside a transaction block are also deleted
+INSERT INTO gtt1 VALUES (1, 'x');
+SELECT count(*) FROM gtt1;
+ count 
+-------
+     0
+(1 row)
+
+-- rollback, and subtransactions
+BEGIN;
+INSERT INTO gtt1 VALUES (1, 'x');
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (2, 'y');
+ROLLBACK TO sp;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+ 1 | x
+(1 row)
+
+ROLLBACK;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+BEGIN;
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (1, 'x');
+RELEASE sp;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+ 1 | x
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+-- index still works after truncation
+BEGIN;
+INSERT INTO gtt1 VALUES (1, 'x');
+INSERT INTO gtt1 VALUES (1, 'x'); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(1) already exists.
+ROLLBACK;
+-- the action applies to the table in a new session too
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+BEGIN;
+INSERT INTO gtt1 VALUES (1, 'x');
+SELECT * FROM gtt1;
+ a | b 
+---+---
+ 1 | x
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+-- and after DISCARD (which forgets the ON COMMIT action) in the same
+-- transaction
+BEGIN;
+INSERT INTO gtt1 VALUES (1, 'x');
+DISCARD GLOBAL TEMP;
+INSERT INTO gtt1 VALUES (2, 'y');
+COMMIT;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+-- no relfrozenxid or relminmxid while empty
+SELECT relfrozenxid = 0 AS no_xid, relminmxid = 0 AS no_mxid
+  FROM pg_global_temp_relation_info('gtt1');
+ no_xid | no_mxid 
+--------+---------
+ t      | t
+(1 row)
+
+BEGIN;
+INSERT INTO gtt1 VALUES (1, 'x');
+SELECT relfrozenxid = 0 AS no_xid, relminmxid = 0 AS no_mxid
+  FROM pg_global_temp_relation_info('gtt1');
+ no_xid | no_mxid 
+--------+---------
+ f      | f
+(1 row)
+
+COMMIT;
+SELECT relfrozenxid = 0 AS no_xid, relminmxid = 0 AS no_mxid
+  FROM pg_global_temp_relation_info('gtt1');
+ no_xid | no_mxid 
+--------+---------
+ t      | t
+(1 row)
+
+DROP TABLE gtt1, gtt2;
+-- As with local temporary tables, ON COMMIT DELETE ROWS on a partitioned
+-- table does not cascade to its partitions
+CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY LIST (a) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES IN (2) ON COMMIT DELETE ROWS;
+INSERT INTO gtt1 VALUES (1), (2);
+SELECT tableoid::regclass, * FROM gtt1;
+ tableoid | a 
+----------+---
+ gtt1_p1  | 1
+(1 row)
+
+DROP TABLE gtt1;
+--
+-- ON COMMIT DELETE ROWS and foreign keys
+--
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT DELETE ROWS;
+DISCARD GLOBAL TEMP;
+-- OK, even though this session has not used the referencing table since DISCARD
+INSERT INTO gtt_pk VALUES (1);
+BEGIN;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt_pk;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_fk;
+ a 
+---
+(0 rows)
+
+DROP TABLE gtt_fk;
+-- Not allowed if only the referenced table is ON COMMIT DELETE ROWS
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT PRESERVE ROWS; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk (a int);
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk NOT VALID; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+DROP TABLE gtt_fk, gtt_pk;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b int REFERENCES gtt1) ON COMMIT DELETE ROWS;
+INSERT INTO gtt1 VALUES (1, 1);
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+DROP TABLE gtt1;
+-- OK for only the referencing table to be ON COMMIT DELETE ROWS
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY);
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT DELETE ROWS;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_pk;
+ a 
+---
+ 1
+(1 row)
+
+SELECT * FROM gtt_fk;
+ a 
+---
+(0 rows)
+
+DROP TABLE gtt_fk, gtt_pk;
+-- The same rules apply to NOT ENFORCED foreign keys, since they might later be
+-- altered to be ENFORCED
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk NOT ENFORCED); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk (a int);
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk NOT ENFORCED; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+DROP TABLE gtt_fk;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int CONSTRAINT gtt_fk_fkey REFERENCES gtt_pk NOT ENFORCED) ON COMMIT DELETE ROWS;
+BEGIN;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1), (2);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+ 2
+(2 rows)
+
+COMMIT;
+SELECT * FROM gtt_pk;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_fk;
+ a 
+---
+(0 rows)
+
+ALTER TABLE gtt_fk ALTER CONSTRAINT gtt_fk_fkey ENFORCED;
+INSERT INTO gtt_fk VALUES (2); -- fail
+ERROR:  insert or update on table "gtt_fk" violates foreign key constraint "gtt_fk_fkey"
+DETAIL:  Key (a)=(2) is not present in table "gtt_pk".
+BEGIN;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+(1 row)
+
+COMMIT;
+DROP TABLE gtt_fk, gtt_pk;
+-- Foreign keys ignore inheritance children, so their settings don't matter
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY);
+CREATE GLOBAL TEMP TABLE gtt_pk_child () INHERITS (gtt_pk) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk);
+DROP TABLE gtt_fk, gtt_pk_child, gtt_pk;
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk_child () INHERITS (gtt_fk);
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk;
+DROP TABLE gtt_fk_child, gtt_fk, gtt_pk;
+-- With partitioned tables, it is the partitions' settings that matter
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_pk1 PARTITION OF gtt_pk FOR VALUES IN (1) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk1 PARTITION OF gtt_fk FOR VALUES IN (1);
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk1" is not.
+DROP TABLE gtt_fk1;
+CREATE GLOBAL TEMP TABLE gtt_fk1 PARTITION OF gtt_fk FOR VALUES IN (1) ON COMMIT DELETE ROWS;
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk;
+INSERT INTO gtt_pk VALUES (1);
+BEGIN;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt_pk;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_fk;
+ a 
+---
+(0 rows)
+
+-- New partitions of the referencing table
+CREATE GLOBAL TEMP TABLE gtt_fk2 PARTITION OF gtt_fk FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk2 (a int);
+ALTER TABLE gtt_fk ATTACH PARTITION gtt_fk2 FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2" is not.
+DROP TABLE gtt_fk2;
+CREATE GLOBAL TEMP TABLE gtt_fk2 (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk2_1 PARTITION OF gtt_fk2 FOR VALUES IN (2);
+ALTER TABLE gtt_fk ATTACH PARTITION gtt_fk2 FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2_1" is not.
+DROP TABLE gtt_fk2_1;
+ALTER TABLE gtt_fk ATTACH PARTITION gtt_fk2 FOR VALUES IN (2);
+CREATE GLOBAL TEMP TABLE gtt_fk2_1 PARTITION OF gtt_fk2 FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2_1" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk2_1 PARTITION OF gtt_fk2 FOR VALUES IN (2) ON COMMIT DELETE ROWS;
+DROP TABLE gtt_fk, gtt_pk;
+-- New partitions of the referenced table
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk1 PARTITION OF gtt_fk FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt_pk1 PARTITION OF gtt_pk FOR VALUES IN (1) ON COMMIT DELETE ROWS; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk1" is not.
+CREATE GLOBAL TEMP TABLE gtt_pk1 (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+ALTER TABLE gtt_pk ATTACH PARTITION gtt_pk1 FOR VALUES IN (1); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk1" is not.
+DROP TABLE gtt_pk1;
+CREATE GLOBAL TEMP TABLE gtt_pk1 PARTITION OF gtt_pk FOR VALUES IN (1);
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+(1 row)
+
+DROP TABLE gtt_fk, gtt_pk;
+--
+-- Two-phase commit is not allowed after using global temporary tables
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+BEGIN;
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+PREPARE TRANSACTION 'gtt'; -- fail
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+BEGIN;
+INSERT INTO gtt1 VALUES (1);
+PREPARE TRANSACTION 'gtt'; -- fail
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+BEGIN;
+CREATE GLOBAL TEMP TABLE gtt2 (a int);
+PREPARE TRANSACTION 'gtt'; -- fail
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+DROP TABLE gtt1;
+--
+-- Indexes
+--
+-- All index AMs, built on a table with data in this session, and on a table
+-- with no data (in which case a new session builds an empty index)
+CREATE GLOBAL TEMP TABLE gtt1 (a int, b int4range, c text, d point, e int[]);
+INSERT INTO gtt1
+  SELECT x, int4range(x, x + 10), 'row ' || x, point(x, x), ARRAY[x, x + 1]
+    FROM generate_series(1, 1000) x;
+CREATE GLOBAL TEMP TABLE gtt2 (LIKE gtt1);
+CREATE INDEX gtt1_btree ON gtt1 USING btree (a);
+CREATE INDEX gtt1_hash ON gtt1 USING hash (c);
+CREATE INDEX gtt1_gist ON gtt1 USING gist (b);
+CREATE INDEX gtt1_spgist ON gtt1 USING spgist (d);
+CREATE INDEX gtt1_gin ON gtt1 USING gin (e);
+CREATE INDEX gtt1_brin ON gtt1 USING brin (a);
+CREATE UNIQUE INDEX gtt1_unique ON gtt1 (c);
+CREATE INDEX gtt1_expr ON gtt1 ((a % 10)) WHERE a > 500;
+CREATE INDEX gtt2_btree ON gtt2 USING btree (a);
+CREATE INDEX gtt2_hash ON gtt2 USING hash (c);
+CREATE INDEX gtt2_gist ON gtt2 USING gist (b);
+CREATE INDEX gtt2_spgist ON gtt2 USING spgist (d);
+CREATE INDEX gtt2_gin ON gtt2 USING gin (e);
+CREATE INDEX gtt2_brin ON gtt2 USING brin (a);
+CREATE UNIQUE INDEX gtt2_unique ON gtt2 (c);
+CREATE INDEX gtt2_expr ON gtt2 ((a % 10)) WHERE a > 500;
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+INSERT INTO gtt1
+  SELECT x, int4range(x, x + 10), 'row ' || x, point(x, x), ARRAY[x, x + 1]
+    FROM generate_series(1, 1000) x;
+INSERT INTO gtt2 SELECT * FROM gtt1;
+INSERT INTO gtt2 VALUES (1, NULL, 'row 1'); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt2_unique"
+DETAIL:  Key (c)=(row 1) already exists.
+VACUUM ANALYZE gtt1, gtt2;
+SET enable_seqscan = off;
+SET enable_bitmapscan = off;
+EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE a = 100;
+                QUERY PLAN                
+------------------------------------------
+ Index Only Scan using gtt2_btree on gtt2
+   Index Cond: (a = 100)
+(2 rows)
+
+SELECT a FROM gtt2 WHERE a = 100;
+  a  
+-----
+ 100
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE c = 'row 100';
+             QUERY PLAN              
+-------------------------------------
+ Index Scan using gtt2_hash on gtt2
+   Index Cond: (c = 'row 100'::text)
+(2 rows)
+
+SELECT a FROM gtt2 WHERE c = 'row 100';
+  a  
+-----
+ 100
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE b @> 105 ORDER BY a;
+                QUERY PLAN                
+------------------------------------------
+ Sort
+   Sort Key: a
+   ->  Index Scan using gtt2_gist on gtt2
+         Index Cond: (b @> 105)
+(4 rows)
+
+SELECT a FROM gtt2 WHERE b @> 105 ORDER BY a;
+  a  
+-----
+  96
+  97
+  98
+  99
+ 100
+ 101
+ 102
+ 103
+ 104
+ 105
+(10 rows)
+
+EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE d ~= point(100, 100);
+               QUERY PLAN                
+-----------------------------------------
+ Index Scan using gtt2_spgist on gtt2
+   Index Cond: (d ~= '(100,100)'::point)
+(2 rows)
+
+SELECT a FROM gtt2 WHERE d ~= point(100, 100);
+  a  
+-----
+ 100
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE a % 10 = 3 AND a > 980 ORDER BY a;
+                QUERY PLAN                
+------------------------------------------
+ Sort
+   Sort Key: a
+   ->  Index Scan using gtt2_expr on gtt2
+         Index Cond: ((a % 10) = 3)
+         Filter: (a > 980)
+(5 rows)
+
+SELECT a FROM gtt2 WHERE a % 10 = 3 AND a > 980 ORDER BY a;
+  a  
+-----
+ 983
+ 993
+(2 rows)
+
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE e @> ARRAY[101] ORDER BY a;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Sort
+   Sort Key: a
+   ->  Bitmap Heap Scan on gtt2
+         Recheck Cond: (e @> '{101}'::integer[])
+         ->  Bitmap Index Scan on gtt2_gin
+               Index Cond: (e @> '{101}'::integer[])
+(6 rows)
+
+SELECT a FROM gtt2 WHERE e @> ARRAY[101] ORDER BY a;
+  a  
+-----
+ 100
+ 101
+(2 rows)
+
+EXPLAIN (COSTS OFF) SELECT count(*) FROM gtt2 WHERE a BETWEEN 100 AND 199;
+                      QUERY PLAN                       
+-------------------------------------------------------
+ Aggregate
+   ->  Bitmap Heap Scan on gtt2
+         Recheck Cond: ((a >= 100) AND (a <= 199))
+         ->  Bitmap Index Scan on gtt2_brin
+               Index Cond: ((a >= 100) AND (a <= 199))
+(5 rows)
+
+SELECT count(*) FROM gtt2 WHERE a BETWEEN 100 AND 199;
+ count 
+-------
+   100
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_indexscan;
+-- Results must match a sequential scan
+SET enable_seqscan = off;
+SELECT count(*) FROM (
+  (SELECT a FROM gtt1 WHERE b @> 105 OR d ~= point(7, 7) OR e @> ARRAY[42]
+   EXCEPT ALL
+   SELECT a FROM gtt2 WHERE b @> 105 OR d ~= point(7, 7) OR e @> ARRAY[42])
+  UNION ALL
+  (SELECT a FROM gtt2 WHERE b @> 105 OR d ~= point(7, 7) OR e @> ARRAY[42]
+   EXCEPT ALL
+   SELECT a FROM gtt1 WHERE b @> 105 OR d ~= point(7, 7) OR e @> ARRAY[42])
+) s;
+ count 
+-------
+     0
+(1 row)
+
+RESET enable_seqscan;
+DROP TABLE gtt1, gtt2;
+-- Concurrent index operations are not supported
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+CREATE INDEX CONCURRENTLY gtt1_b_idx ON gtt1 (b); -- fail
+ERROR:  cannot create index on global temporary table "gtt1" concurrently
+CREATE INDEX gtt1_b_idx ON gtt1 (b);
+DROP INDEX CONCURRENTLY gtt1_b_idx; -- fail
+ERROR:  cannot drop global temporary index "gtt1_b_idx" concurrently
+REINDEX INDEX CONCURRENTLY gtt1_pkey; -- fail
+ERROR:  cannot reindex global temporary index "gtt1_pkey" concurrently
+REINDEX TABLE CONCURRENTLY gtt1; -- fail
+ERROR:  cannot reindex global temporary table "gtt1" concurrently
+REINDEX SCHEMA CONCURRENTLY global_temp_tests; -- OK, gtt1 has no data
+INSERT INTO gtt1 VALUES (1, 'x');
+REINDEX SCHEMA CONCURRENTLY global_temp_tests; -- skips with a warning
+WARNING:  cannot reindex global temporary tables concurrently, skipping all
+-- REINDEX only changes the relfilenode in this session
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+    rel     | initialized | has_data | relfilenode 
+------------+-------------+----------+-------------
+ gtt1       | t           | t        | default
+ gtt1_pkey  | t           | t        | default
+ gtt1_b_idx | t           | t        | default
+(3 rows)
+
+REINDEX INDEX gtt1_b_idx;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+    rel     | initialized | has_data | relfilenode 
+------------+-------------+----------+-------------
+ gtt1       | t           | t        | default
+ gtt1_pkey  | t           | t        | default
+ gtt1_b_idx | t           | t        | new
+(3 rows)
+
+REINDEX TABLE gtt1;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+    rel     | initialized | has_data | relfilenode 
+------------+-------------+----------+-------------
+ gtt1       | t           | t        | default
+ gtt1_pkey  | t           | t        | new
+ gtt1_b_idx | t           | t        | new
+(3 rows)
+
+SELECT c.relname, c.relfilenode = c.oid AS default_relfilenode
+  FROM pg_class c WHERE c.relname ~ '^gtt1' ORDER BY 1;
+  relname   | default_relfilenode 
+------------+---------------------
+ gtt1       | t
+ gtt1_b_idx | t
+ gtt1_pkey  | t
+(3 rows)
+
+SET enable_seqscan = off;
+SELECT * FROM gtt1 WHERE b = 'x';
+ a | b 
+---+---
+ 1 | x
+(1 row)
+
+RESET enable_seqscan;
+-- REINDEX SCHEMA skips global temporary tables with no data in this
+-- session, since there is nothing to rebuild
+DROP TABLE gtt1;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
+CREATE GLOBAL TEMP TABLE gtt2 (a int PRIMARY KEY);
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM gtt2;
+ a 
+---
+(0 rows)
+
+REINDEX SCHEMA global_temp_tests;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt2', 'gtt2_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | default
+ gtt1_pkey | t           | t        | new
+ gtt2      | t           | f        | default
+ gtt2_pkey | t           | t        | default
+(4 rows)
+
+DROP TABLE gtt1, gtt2;
+-- pg_global_temp_index_info() reports the effective state of an index in
+-- this session, even if it has not been opened yet
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+CREATE INDEX gtt1_idx ON gtt1 (a);
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM pg_global_temp_index_info('gtt1_idx');
+ indisvalid | indisready 
+------------+------------
+ t          | t
+(1 row)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_idx');
+   rel    | initialized | has_data | relfilenode 
+----------+-------------+----------+-------------
+ gtt1     | f           |          | 
+ gtt1_idx | f           |          | 
+(2 rows)
+
+SELECT * FROM pg_global_temp_index_info('gtt1_idx');
+ indisvalid | indisready 
+------------+------------
+ t          | t
+(1 row)
+
+SELECT * FROM pg_global_temp_index_info('gtt1'); -- not an index
+ indisvalid | indisready 
+------------+------------
+            | 
+(1 row)
+
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+SELECT * FROM pg_global_temp_index_info('gtt1'); -- still not an index
+ indisvalid | indisready 
+------------+------------
+            | 
+(1 row)
+
+SELECT * FROM pg_global_temp_index_info('pg_class_oid_index'); -- not global temp
+ indisvalid | indisready 
+------------+------------
+            | 
+(1 row)
+
+SELECT * FROM pg_global_temp_index_info(0); -- does not exist
+ indisvalid | indisready 
+------------+------------
+            | 
+(1 row)
+
+SELECT * FROM pg_global_temp_relation_info('pg_class'); -- not global temp
+ relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+             |               |          |           |               |              |              |            | 
+(1 row)
+
+SELECT * FROM pg_global_temp_relation_info(0); -- does not exist
+ relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
+             |               |          |           |               |              |              |            | 
+(1 row)
+
+DROP TABLE gtt1;
+--
+-- Partitioning and inheritance
+--
+-- Partitions of a global temporary table must be global temporary, and
+-- partitions of other kinds of table cannot be global temporary
+CREATE TABLE perm_parted (a int) PARTITION BY LIST (a);
+CREATE TEMP TABLE temp_parted (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_parted (a int) PARTITION BY LIST (a);
+CREATE TABLE perm_part PARTITION OF gtt_parted FOR VALUES IN (1); -- fail
+ERROR:  cannot create a permanent relation as partition of global temporary relation "gtt_parted"
+CREATE TEMP TABLE temp_part PARTITION OF gtt_parted FOR VALUES IN (1); -- fail
+ERROR:  cannot create a local temporary relation as partition of global temporary relation "gtt_parted"
+CREATE GLOBAL TEMP TABLE gtt_part1 PARTITION OF gtt_parted FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt_part PARTITION OF perm_parted FOR VALUES IN (1); -- fail
+ERROR:  cannot create a global temporary relation as partition of permanent relation "perm_parted"
+CREATE GLOBAL TEMP TABLE gtt_part PARTITION OF temp_parted FOR VALUES IN (1); -- fail
+ERROR:  cannot create a global temporary relation as partition of local temporary relation "temp_parted"
+CREATE TEMP TABLE temp_part PARTITION OF perm_parted FOR VALUES IN (1); -- fail
+ERROR:  cannot create a local temporary relation as partition of permanent relation "perm_parted"
+CREATE TABLE perm_part PARTITION OF temp_parted FOR VALUES IN (1); -- fail
+ERROR:  cannot create a permanent relation as partition of local temporary relation "temp_parted"
+CREATE TABLE perm_part (a int);
+CREATE TEMP TABLE temp_part (a int);
+CREATE GLOBAL TEMP TABLE gtt_part2 (a int);
+CREATE GLOBAL TEMP TABLE gtt_part3 (a int);
+ALTER TABLE gtt_parted ATTACH PARTITION perm_part FOR VALUES IN (2); -- fail
+ERROR:  cannot attach a permanent relation as partition of global temporary relation "gtt_parted"
+ALTER TABLE gtt_parted ATTACH PARTITION temp_part FOR VALUES IN (2); -- fail
+ERROR:  cannot attach a local temporary relation as partition of global temporary relation "gtt_parted"
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_part2 FOR VALUES IN (2);
+ALTER TABLE perm_parted ATTACH PARTITION gtt_part3 FOR VALUES IN (2); -- fail
+ERROR:  cannot attach a global temporary relation as partition of permanent relation "perm_parted"
+ALTER TABLE temp_parted ATTACH PARTITION gtt_part3 FOR VALUES IN (2); -- fail
+ERROR:  cannot attach a global temporary relation as partition of local temporary relation "temp_parted"
+ALTER TABLE perm_parted ATTACH PARTITION temp_part FOR VALUES IN (2); -- fail
+ERROR:  cannot attach a local temporary relation as partition of permanent relation "perm_parted"
+ALTER TABLE temp_parted ATTACH PARTITION perm_part FOR VALUES IN (2); -- fail
+ERROR:  cannot attach a permanent relation as partition of local temporary relation "temp_parted"
+-- Inheritance children of global temporary and permanent tables may be of
+-- any kind, but children of local temporary tables must be local temporary
+CREATE TABLE perm_child () INHERITS (gtt_parted); -- fail (partitioned)
+ERROR:  cannot inherit from partitioned table "gtt_parted"
+CREATE TABLE perm_parent (a int);
+CREATE TEMP TABLE temp_parent (a int);
+CREATE GLOBAL TEMP TABLE gtt_parent (a int);
+CREATE TABLE perm_child1 () INHERITS (gtt_parent);
+CREATE TEMP TABLE temp_child1 () INHERITS (gtt_parent);
+CREATE GLOBAL TEMP TABLE gtt_child1 () INHERITS (gtt_parent);
+CREATE GLOBAL TEMP TABLE gtt_child2 () INHERITS (perm_parent);
+CREATE GLOBAL TEMP TABLE gtt_child3 () INHERITS (temp_parent); -- fail
+ERROR:  global temporary relation cannot inherit from local temporary relation "temp_parent"
+CREATE TABLE perm_child2 () INHERITS (temp_parent); -- fail
+ERROR:  permanent relation cannot inherit from local temporary relation "temp_parent"
+CREATE TABLE perm_child3 (a int);
+ALTER TABLE perm_child3 INHERIT gtt_parent;
+CREATE GLOBAL TEMP TABLE gtt_child3 (a int);
+ALTER TABLE gtt_child3 INHERIT perm_parent;
+ALTER TABLE gtt_child3 INHERIT temp_parent; -- fail
+ERROR:  global temporary relation cannot inherit from local temporary relation "temp_parent"
+-- Data in a partitioned global temporary table is session-local
+INSERT INTO gtt_parted VALUES (1), (2);
+INSERT INTO gtt_parent VALUES (0);
+INSERT INTO perm_child1 VALUES (1);
+INSERT INTO temp_child1 VALUES (2);
+INSERT INTO gtt_child1 VALUES (3);
+INSERT INTO perm_parent VALUES (10);
+INSERT INTO gtt_child2 VALUES (11);
+SELECT tableoid::regclass, * FROM gtt_parted ORDER BY a;
+ tableoid  | a 
+-----------+---
+ gtt_part1 | 1
+ gtt_part2 | 2
+(2 rows)
+
+SELECT tableoid::regclass, * FROM gtt_parent ORDER BY a;
+  tableoid   | a 
+-------------+---
+ gtt_parent  | 0
+ perm_child1 | 1
+ temp_child1 | 2
+ gtt_child1  | 3
+(4 rows)
+
+SELECT tableoid::regclass, * FROM perm_parent ORDER BY a;
+  tableoid   | a  
+-------------+----
+ perm_parent | 10
+ gtt_child2  | 11
+(2 rows)
+
+SELECT * FROM gtt_state('gtt_parted', 'gtt_part1', 'gtt_part2', 'gtt_parent');
+    rel     | initialized | has_data | relfilenode 
+------------+-------------+----------+-------------
+ gtt_parted | t           | f        | default
+ gtt_part1  | t           | t        | default
+ gtt_part2  | t           | t        | default
+ gtt_parent | t           | t        | default
+(4 rows)
+
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT tableoid::regclass, * FROM gtt_parted ORDER BY a;
+ tableoid | a 
+----------+---
+(0 rows)
+
+SELECT tableoid::regclass, * FROM gtt_parent ORDER BY a;
+  tableoid   | a 
+-------------+---
+ perm_child1 | 1
+(1 row)
+
+SELECT tableoid::regclass, * FROM perm_parent ORDER BY a;
+  tableoid   | a  
+-------------+----
+ perm_parent | 10
+(1 row)
+
+ALTER TABLE gtt_parted DETACH PARTITION gtt_part2;
+DROP TABLE perm_parted, gtt_parted, gtt_part2, gtt_part3, perm_part,
+           perm_parent, gtt_parent CASCADE;
+NOTICE:  drop cascades to 5 other objects
+DETAIL:  drop cascades to table perm_child1
+drop cascades to table gtt_child1
+drop cascades to table perm_child3
+drop cascades to table gtt_child2
+drop cascades to table gtt_child3
+-- Partitioned indexes: a session-local copy of indisvalid is kept, and
+-- updated together with pg_index when a partitioned index becomes valid
+CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES IN (2);
+CREATE INDEX gtt1_a_idx ON ONLY gtt1 (a);
+CREATE VIEW gtt1_index_info AS
+  SELECT c.relname, i.indisvalid AS global_valid, i.indisready AS global_ready,
+         t.indisvalid AS local_valid, t.indisready AS local_ready
+    FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid,
+         LATERAL pg_global_temp_index_info(c.oid) t
+   WHERE c.relname ~ '^gtt1(_p\d)?_a_idx$';
+SELECT * FROM gtt1_index_info ORDER BY 1;
+  relname   | global_valid | global_ready | local_valid | local_ready 
+------------+--------------+--------------+-------------+-------------
+ gtt1_a_idx | f            | t            | f           | t
+(1 row)
+
+CREATE INDEX gtt1_p1_a_idx ON gtt1_p1 (a);
+ALTER INDEX gtt1_a_idx ATTACH PARTITION gtt1_p1_a_idx;
+SELECT * FROM gtt1_index_info ORDER BY 1;
+    relname    | global_valid | global_ready | local_valid | local_ready 
+---------------+--------------+--------------+-------------+-------------
+ gtt1_a_idx    | f            | t            | f           | t
+ gtt1_p1_a_idx | t            | t            | t           | t
+(2 rows)
+
+CREATE INDEX gtt1_p2_a_idx ON gtt1_p2 (a);
+ALTER INDEX gtt1_a_idx ATTACH PARTITION gtt1_p2_a_idx;
+SELECT * FROM gtt1_index_info ORDER BY 1;
+    relname    | global_valid | global_ready | local_valid | local_ready 
+---------------+--------------+--------------+-------------+-------------
+ gtt1_a_idx    | t            | t            | t           | t
+ gtt1_p1_a_idx | t            | t            | t           | t
+ gtt1_p2_a_idx | t            | t            | t           | t
+(3 rows)
+
+\d gtt1_a_idx
+Partitioned index "global_temp_tests.gtt1_a_idx"
+ Column |  Type   | Key? | Definition 
+--------+---------+------+------------
+ a      | integer | yes  | a
+btree, for table "global_temp_tests.gtt1"
+Number of partitions: 2 (Use \d+ to list them.)
+
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt1_index_info ORDER BY 1;
+    relname    | global_valid | global_ready | local_valid | local_ready 
+---------------+--------------+--------------+-------------+-------------
+ gtt1_a_idx    | t            | t            | t           | t
+ gtt1_p1_a_idx | t            | t            | t           | t
+ gtt1_p2_a_idx | t            | t            | t           | t
+(3 rows)
+
+DROP INDEX gtt1_a_idx;
+CREATE INDEX gtt1_a_idx ON gtt1 (a); -- creates and attaches partition indexes
+SELECT * FROM gtt1_index_info ORDER BY 1;
+    relname    | global_valid | global_ready | local_valid | local_ready 
+---------------+--------------+--------------+-------------+-------------
+ gtt1_a_idx    | t            | t            | t           | t
+ gtt1_p1_a_idx | t            | t            | t           | t
+ gtt1_p2_a_idx | t            | t            | t           | t
+(3 rows)
+
+\d gtt1
+Global temporary partitioned table "global_temp_tests.gtt1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 
+Partition key: LIST (a)
+Indexes:
+    "gtt1_a_idx" btree (a)
+Number of partitions: 2 (Use \d+ to list them.)
+
+DROP VIEW gtt1_index_info;
+DROP TABLE gtt1;
+-- pg_index.indisvalid for a partitioned index reflects whether it has a
+-- complete set of child indexes, which is the same in all sessions, so a
+-- partitioned index created ON ONLY is invalid in pg_index, and in new
+-- sessions, until all its partitions have attached indexes.  A partitioned
+-- index attaching such an index is invalid in pg_index too.
+CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1, 2)
+  PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1_1 PARTITION OF gtt1_p1 FOR VALUES IN (1);
+CREATE INDEX gtt1_p1_a_idx ON ONLY gtt1_p1 (a);
+CREATE INDEX gtt1_a_idx ON gtt1 (a);
+SELECT c.relname, i.indisvalid AS global_valid, t.indisvalid AS local_valid
+  FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid,
+       LATERAL pg_global_temp_index_info(c.oid) t
+ WHERE c.relname ~ '^gtt1' ORDER BY 1;
+    relname    | global_valid | local_valid 
+---------------+--------------+-------------
+ gtt1_a_idx    | f            | f
+ gtt1_p1_a_idx | f            | f
+(2 rows)
+
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT c.relname, i.indisvalid AS global_valid, t.indisvalid AS local_valid
+  FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid,
+       LATERAL pg_global_temp_index_info(c.oid) t
+ WHERE c.relname ~ '^gtt1' ORDER BY 1;
+    relname    | global_valid | local_valid 
+---------------+--------------+-------------
+ gtt1_a_idx    | f            | f
+ gtt1_p1_a_idx | f            | f
+(2 rows)
+
+CREATE UNIQUE INDEX gtt1_p1_a_key ON ONLY gtt1_p1 (a);
+CREATE GLOBAL TEMP TABLE gtt1_fk (a int REFERENCES gtt1_p1 (a)); -- fails
+ERROR:  there is no unique constraint matching given keys for referenced table "gtt1_p1"
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+\d gtt1_p1
+Global temporary partitioned table "global_temp_tests.gtt1_p1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           |          | 
+Partition of: gtt1 FOR VALUES IN (1, 2)
+Partition key: LIST (a)
+Indexes:
+    "gtt1_p1_a_idx" btree (a) INVALID
+    "gtt1_p1_a_key" UNIQUE, btree (a) INVALID
+Number of partitions: 1 (Use \d+ to list them.)
+
+CREATE GLOBAL TEMP TABLE gtt1_fk (a int REFERENCES gtt1_p1 (a)); -- fails
+ERROR:  there is no unique constraint matching given keys for referenced table "gtt1_p1"
+DROP INDEX gtt1_p1_a_key;
+CREATE INDEX gtt1_p1_1_a_idx ON gtt1_p1_1 (a);
+ALTER INDEX gtt1_p1_a_idx ATTACH PARTITION gtt1_p1_1_a_idx;
+SELECT c.relname, i.indisvalid AS global_valid, t.indisvalid AS local_valid
+  FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid,
+       LATERAL pg_global_temp_index_info(c.oid) t
+ WHERE c.relname ~ '^gtt1' ORDER BY 1;
+     relname     | global_valid | local_valid 
+-----------------+--------------+-------------
+ gtt1_a_idx      | t            | t
+ gtt1_p1_1_a_idx | t            | t
+ gtt1_p1_a_idx   | t            | t
+(3 rows)
+
+DROP TABLE gtt1;
+--
+-- Constraints
+--
+-- Foreign keys between global temporary tables and other kinds of table
+CREATE TABLE perm_pk (a int PRIMARY KEY);
+CREATE TEMP TABLE temp_pk (a int PRIMARY KEY);
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY);
+CREATE TABLE fk (a int REFERENCES gtt_pk); -- fail
+ERROR:  constraints on permanent tables may reference only permanent tables
+CREATE TEMP TABLE fk (a int REFERENCES gtt_pk); -- fail
+ERROR:  constraints on local temporary tables may reference only local temporary tables
+CREATE GLOBAL TEMP TABLE fk (a int REFERENCES perm_pk); -- fail
+ERROR:  constraints on global temporary tables may reference only global temporary tables
+CREATE GLOBAL TEMP TABLE fk (a int REFERENCES temp_pk); -- fail
+ERROR:  constraints on global temporary tables may reference only global temporary tables
+CREATE GLOBAL TEMP TABLE fk (a int REFERENCES gtt_pk);
+ALTER TABLE fk ADD FOREIGN KEY (a) REFERENCES perm_pk; -- fail
+ERROR:  constraints on global temporary tables may reference only global temporary tables
+CREATE TABLE perm_fk (a int);
+ALTER TABLE perm_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk; -- fail
+ERROR:  constraints on permanent tables may reference only permanent tables
+-- Foreign keys are enforced against this session's data only
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO fk VALUES (1);
+INSERT INTO fk VALUES (2); -- fail
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_a_fkey"
+DETAIL:  Key (a)=(2) is not present in table "gtt_pk".
+DELETE FROM gtt_pk WHERE a = 1; -- fail
+ERROR:  update or delete on table "gtt_pk" violates foreign key constraint "fk_a_fkey" on table "fk"
+DETAIL:  Key (a)=(1) is still referenced from table "fk".
+ALTER TABLE fk DROP CONSTRAINT fk_a_fkey;
+INSERT INTO fk VALUES (2);
+ALTER TABLE fk ADD FOREIGN KEY (a) REFERENCES gtt_pk ON DELETE CASCADE; -- fail
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_a_fkey"
+DETAIL:  Key (a)=(2) is not present in table "gtt_pk".
+DELETE FROM fk WHERE a = 2;
+ALTER TABLE fk ADD FOREIGN KEY (a) REFERENCES gtt_pk ON DELETE CASCADE;
+DELETE FROM gtt_pk WHERE a = 1;
+SELECT * FROM fk;
+ a 
+---
+(0 rows)
+
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO fk VALUES (1);
+INSERT INTO fk VALUES (2); -- fail
+ERROR:  insert or update on table "fk" violates foreign key constraint "fk_a_fkey"
+DETAIL:  Key (a)=(2) is not present in table "gtt_pk".
+DROP TABLE perm_pk, gtt_pk, fk, perm_fk CASCADE;
+-- With no other sessions using the table, constraints can be added, and are
+-- validated against this session's data
+CREATE GLOBAL TEMP TABLE gtt1 (a int, b int, c box);
+INSERT INTO gtt1 VALUES (1, 1, box '((0,0),(1,1))'), (2, NULL, box '((2,2),(3,3))');
+ALTER TABLE gtt1 ADD CONSTRAINT gtt1_a_check CHECK (a > 1); -- fail
+ERROR:  check constraint "gtt1_a_check" of relation "gtt1" is violated by some row
+ALTER TABLE gtt1 ADD CONSTRAINT gtt1_a_check CHECK (a > 0);
+ALTER TABLE gtt1 ALTER COLUMN b SET NOT NULL; -- fail
+ERROR:  column "b" of relation "gtt1" contains null values
+ALTER TABLE gtt1 ALTER COLUMN a SET NOT NULL;
+ALTER TABLE gtt1 ADD CONSTRAINT gtt1_b_nn NOT NULL b NOT VALID;
+ALTER TABLE gtt1 VALIDATE CONSTRAINT gtt1_b_nn; -- fail
+ERROR:  column "b" of relation "gtt1" contains null values
+ALTER TABLE gtt1 ADD CONSTRAINT gtt1_b_check CHECK (b > 1) NOT VALID;
+ALTER TABLE gtt1 VALIDATE CONSTRAINT gtt1_b_check; -- fail
+ERROR:  check constraint "gtt1_b_check" of relation "gtt1" is violated by some row
+UPDATE gtt1 SET b = 2;
+ALTER TABLE gtt1 VALIDATE CONSTRAINT gtt1_b_nn;
+ALTER TABLE gtt1 VALIDATE CONSTRAINT gtt1_b_check;
+ALTER TABLE gtt1 ADD PRIMARY KEY (b); -- fail
+ERROR:  could not create unique index "gtt1_pkey"
+DETAIL:  Key (b)=(2) is duplicated.
+ALTER TABLE gtt1 ADD PRIMARY KEY (a);
+ALTER TABLE gtt1 ADD CONSTRAINT gtt1_b_key UNIQUE (b); -- fail
+ERROR:  could not create unique index "gtt1_b_key"
+DETAIL:  Key (b)=(2) is duplicated.
+CREATE UNIQUE INDEX gtt1_a_b_idx ON gtt1 (a, b);
+ALTER TABLE gtt1 ADD CONSTRAINT gtt1_a_b_key UNIQUE USING INDEX gtt1_a_b_idx;
+NOTICE:  ALTER TABLE / ADD CONSTRAINT USING INDEX will rename index "gtt1_a_b_idx" to "gtt1_a_b_key"
+ALTER TABLE gtt1 ADD CONSTRAINT gtt1_c_excl EXCLUDE USING gist (c WITH &&);
+INSERT INTO gtt1 VALUES (3, 3, box '((0,0),(5,5))'); -- fail
+ERROR:  conflicting key value violates exclusion constraint "gtt1_c_excl"
+DETAIL:  Key (c)=((5,5),(0,0)) conflicts with existing key (c)=((1,1),(0,0)).
+\d gtt1
+  Global temporary table "global_temp_tests.gtt1"
+ Column |  Type   | Collation | Nullable | Default 
+--------+---------+-----------+----------+---------
+ a      | integer |           | not null | 
+ b      | integer |           | not null | 
+ c      | box     |           |          | 
+Indexes:
+    "gtt1_pkey" PRIMARY KEY, btree (a)
+    "gtt1_a_b_key" UNIQUE CONSTRAINT, btree (a, b)
+    "gtt1_c_excl" EXCLUDE USING gist (c WITH &&)
+Check constraints:
+    "gtt1_a_check" CHECK (a > 0)
+    "gtt1_b_check" CHECK (b > 1)
+
+DROP TABLE gtt1;
+-- Domain constraints are validated against this session's data
+CREATE DOMAIN gtt_dom AS int;
+CREATE GLOBAL TEMP TABLE gtt1 (a gtt_dom);
+INSERT INTO gtt1 VALUES (-1), (NULL);
+ALTER DOMAIN gtt_dom ADD CONSTRAINT gtt_dom_check CHECK (VALUE > 0); -- fail
+ERROR:  column "a" of table "gtt1" contains values that violate the new constraint
+ALTER DOMAIN gtt_dom SET NOT NULL; -- fail
+ERROR:  column "a" of table "gtt1" contains null values
+DELETE FROM gtt1;
+ALTER DOMAIN gtt_dom ADD CONSTRAINT gtt_dom_check CHECK (VALUE > 0);
+ALTER DOMAIN gtt_dom SET NOT NULL;
+INSERT INTO gtt1 VALUES (-1); -- fail
+ERROR:  value for domain gtt_dom violates check constraint "gtt_dom_check"
+DROP TABLE gtt1;
+DROP DOMAIN gtt_dom;
+--
+-- Read-only transactions can write to global temporary tables, as they can
+-- to local temporary tables, but not run other commands
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+CREATE GLOBAL TEMP TABLE gtt2 (a int REFERENCES gtt1) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt2_p1 PARTITION OF gtt2 DEFAULT;
+CREATE TABLE perm (a int);
+BEGIN READ ONLY;
+INSERT INTO gtt1 VALUES (1, 'x'), (2, 'y'), (3, 'z');
+COPY gtt1 FROM stdin;
+INSERT INTO gtt2 VALUES (1), (4);
+UPDATE gtt1 SET b = 'updated' WHERE a = 1;
+DELETE FROM gtt1 WHERE a = 3;
+MERGE INTO gtt1 USING (VALUES (2)) v(a) ON gtt1.a = v.a
+  WHEN MATCHED THEN UPDATE SET b = 'merged';
+WITH ins AS (INSERT INTO gtt1 VALUES (5, 'cte') RETURNING *) SELECT * FROM ins;
+ a |  b  
+---+-----
+ 5 | cte
+(1 row)
+
+SELECT * FROM gtt1 ORDER BY a FOR UPDATE;
+ a |    b    
+---+---------
+ 1 | updated
+ 2 | merged
+ 4 | copied
+ 5 | cte
+(4 rows)
+
+SAVEPOINT sp;
+INSERT INTO gtt2 VALUES (3); -- fail (foreign key)
+ERROR:  insert or update on table "gtt2_p1" violates foreign key constraint "gtt2_a_fkey"
+DETAIL:  Key (a)=(3) is not present in table "gtt1".
+ROLLBACK TO sp;
+INSERT INTO perm SELECT a FROM gtt1; -- fail
+ERROR:  cannot execute INSERT in a read-only transaction
+ROLLBACK TO sp;
+WITH ins AS (INSERT INTO perm VALUES (1) RETURNING *)
+  INSERT INTO gtt1 SELECT a + 10 FROM ins; -- fail
+ERROR:  cannot execute INSERT in a read-only transaction
+ROLLBACK TO sp;
+TRUNCATE gtt1; -- fail
+ERROR:  cannot execute TRUNCATE TABLE in a read-only transaction
+ROLLBACK TO sp;
+CREATE INDEX ON gtt1 (b); -- fail
+ERROR:  cannot execute CREATE INDEX in a read-only transaction
+ROLLBACK TO sp;
+COMMIT;
+SELECT * FROM gtt1 ORDER BY a;
+ a |    b    
+---+---------
+ 1 | updated
+ 2 | merged
+ 4 | copied
+ 5 | cte
+(4 rows)
+
+SELECT * FROM gtt2 ORDER BY a;
+ a 
+---
+ 1
+ 4
+(2 rows)
+
+DROP TABLE gtt1, gtt2, perm;
+--
+-- ALTER TABLE
+--
+-- Commands that don't rewrite the table are allowed
+CREATE GLOBAL TEMP TABLE gtt1 (a int, b varchar(10), c text);
+INSERT INTO gtt1 VALUES (1, 'x', 'y');
+ALTER TABLE gtt1 RENAME COLUMN c TO cc;
+ALTER TABLE gtt1 ADD COLUMN d int DEFAULT 42;
+ALTER TABLE gtt1 DROP COLUMN cc;
+ALTER TABLE gtt1 ALTER COLUMN b TYPE varchar(20);
+ALTER TABLE gtt1 ALTER COLUMN a SET STATISTICS 50;
+ALTER TABLE gtt1 SET (fillfactor = 70);
+ALTER TABLE gtt1 SET ACCESS METHOD heap;
+ALTER TABLE gtt1 RENAME TO gtt2;
+SELECT * FROM gtt2;
+ a | b | d  
+---+---+----
+ 1 | x | 42
+(1 row)
+
+SELECT * FROM gtt_state('gtt2');
+ rel  | initialized | has_data | relfilenode 
+------+-------------+----------+-------------
+ gtt2 | t           | t        | default
+(1 row)
+
+-- Commands that rewrite the table are not supported yet
+ALTER TABLE gtt2 ALTER COLUMN a TYPE numeric; -- fail
+ERROR:  cannot rewrite global temporary table "gtt2"
+DETAIL:  ALTER TABLE commands that require a table rewrite are not yet supported for global temporary tables.
+ALTER TABLE gtt2 ADD COLUMN e float8 DEFAULT random(); -- fail
+ERROR:  cannot rewrite global temporary table "gtt2"
+DETAIL:  ALTER TABLE commands that require a table rewrite are not yet supported for global temporary tables.
+ALTER TABLE gtt2 ALTER COLUMN b TYPE varchar(5); -- fail
+ERROR:  cannot rewrite global temporary table "gtt2"
+DETAIL:  ALTER TABLE commands that require a table rewrite are not yet supported for global temporary tables.
+ALTER TABLE gtt2 SET LOGGED; -- fail
+ERROR:  cannot change logged status of table "gtt2" because it is temporary
+ALTER TABLE gtt2 SET UNLOGGED; -- fail
+ERROR:  cannot change logged status of table "gtt2" because it is temporary
+SELECT * FROM gtt2;
+ a | b | d  
+---+---+----
+ 1 | x | 42
+(1 row)
+
+DROP TABLE gtt2;
+-- Changing a column's type without rewriting the table recreates its indexes,
+-- reusing their existing storage
+CREATE FUNCTION gtt1_check(OUT heap_rows bigint, OUT pkey_rows bigint,
+                           OUT b_idx_rows bigint, OUT pkey_ok bool,
+                           OUT b_idx_ok bool)
+LANGUAGE plpgsql SET enable_bitmapscan = off AS
+$$
+BEGIN
+  SET LOCAL enable_seqscan = on;
+  SET LOCAL enable_indexscan = off;
+  SET LOCAL enable_indexonlyscan = off;
+  EXECUTE 'SELECT count(*) FROM gtt1' INTO heap_rows;
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_indexscan = on;
+  EXECUTE $q$SELECT count(*) FROM gtt1 WHERE a > ''$q$ INTO pkey_rows;
+  EXECUTE $q$SELECT count(*) FROM gtt1 WHERE b > ''$q$ INTO b_idx_rows;
+  SELECT indisvalid AND indisready INTO pkey_ok
+    FROM pg_global_temp_index_info('gtt1_pkey');
+  SELECT indisvalid AND indisready INTO b_idx_ok
+    FROM pg_global_temp_index_info('gtt1_b_idx');
+END
+$$;
+CREATE GLOBAL TEMP TABLE gtt1 (a varchar(10) PRIMARY KEY, b varchar(10));
+CREATE INDEX gtt1_b_idx ON gtt1 (b);
+INSERT INTO gtt1 SELECT x, x FROM generate_series(1, 1000) x;
+SELECT pg_relation_filepath('gtt1_pkey') AS pkey_path,
+       pg_relation_filepath('gtt1_b_idx') AS b_idx_path \gset
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(20),
+                 ALTER COLUMN b TYPE varchar(20);
+SELECT pg_relation_filepath('gtt1_pkey') = :'pkey_path' AS pkey_reused,
+       pg_relation_filepath('gtt1_b_idx') = :'b_idx_path' AS b_idx_reused;
+ pkey_reused | b_idx_reused 
+-------------+--------------
+ t           | t
+(1 row)
+
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1000 |      1000 |       1000 | t       | t
+(1 row)
+
+INSERT INTO gtt1 VALUES ('5'); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(5) already exists.
+-- Rolled back, on its own, and after using the new indexes
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(30);
+ROLLBACK;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1000 |      1000 |       1000 | t       | t
+(1 row)
+
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(30);
+INSERT INTO gtt1 VALUES ('1001', '1001');
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+ROLLBACK;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1000 |      1000 |       1000 | t       | t
+(1 row)
+
+INSERT INTO gtt1 VALUES ('5'); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(5) already exists.
+-- Repeatedly, in nested subtransactions
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(30);
+SAVEPOINT sp1;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(40);
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+SAVEPOINT sp2;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(60);
+INSERT INTO gtt1 VALUES ('1001', '1001');
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+RELEASE sp2;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+ROLLBACK TO sp1;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1000 |      1000 |       1000 | t       | t
+(1 row)
+
+SAVEPOINT sp2;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(40);
+INSERT INTO gtt1 VALUES ('1002', '1002');
+RELEASE sp2;
+COMMIT;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+INSERT INTO gtt1 VALUES ('5'); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(5) already exists.
+-- Reusing an index that was itself rebuilt in the same transaction
+BEGIN;
+REINDEX TABLE gtt1;
+SAVEPOINT sp1;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+ROLLBACK TO sp1;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+ROLLBACK;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+-- Dropping the table afterwards
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+DROP TABLE gtt1;
+ROLLBACK;
+SELECT * FROM gtt1_check();
+ heap_rows | pkey_rows | b_idx_rows | pkey_ok | b_idx_ok 
+-----------+-----------+------------+---------+----------
+      1001 |      1001 |       1001 | t       | t
+(1 row)
+
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+DROP TABLE gtt1;
+DROP FUNCTION gtt1_check;
+-- Changing tablespace is not supported yet, except for relations without
+-- storage
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
+ALTER TABLE gtt1 SET TABLESPACE regress_global_temp_tblspc;
+ALTER INDEX gtt1_pkey SET TABLESPACE regress_global_temp_tblspc;
+ALTER TABLE gtt1_p1 SET TABLESPACE regress_global_temp_tblspc; -- fail
+ERROR:  cannot change tablespace of global temporary relation "gtt1_p1"
+ALTER INDEX gtt1_p1_pkey SET TABLESPACE regress_global_temp_tblspc; -- fail
+ERROR:  cannot change tablespace of global temporary relation "gtt1_p1_pkey"
+REINDEX (TABLESPACE regress_global_temp_tblspc) TABLE gtt1_p1; -- fail
+ERROR:  cannot change tablespace of global temporary relation "gtt1_p1_pkey"
+REINDEX (TABLESPACE regress_global_temp_tblspc) INDEX gtt1_p1_pkey; -- fail
+ERROR:  cannot change tablespace of global temporary relation "gtt1_p1_pkey"
+INSERT INTO gtt1 VALUES (1);
+REINDEX (TABLESPACE regress_global_temp_tblspc) SCHEMA global_temp_tests; -- skipped
+CREATE TABLE perm1 (a int);
+ALTER TABLE ALL IN TABLESPACE pg_default OWNED BY regress_global_temp_user
+  SET TABLESPACE regress_global_temp_tblspc; -- skips gtt1_p1
+SELECT relname, reltablespace <> 0 AS moved FROM pg_class
+ WHERE relname IN ('gtt1', 'gtt1_pkey', 'gtt1_p1', 'gtt1_p1_pkey', 'perm1')
+ ORDER BY 1;
+   relname    | moved 
+--------------+-------
+ gtt1         | t
+ gtt1_p1      | f
+ gtt1_p1_pkey | f
+ gtt1_pkey    | t
+ perm1        | t
+(5 rows)
+
+DROP TABLE gtt1, perm1;
+-- Global temporary tables can be created in other tablespaces, which then
+-- cannot be dropped while the table exists, even if no session has storage
+-- there
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY USING INDEX TABLESPACE regress_global_temp_tblspc)
+  TABLESPACE regress_global_temp_tblspc;
+INSERT INTO gtt1 VALUES (1);
+SELECT pg_relation_filepath('gtt1') ~ '^pg_tblspc/\d+/PG_[^/]+/\d+/t\d+_\d+$' AS local_path;
+ local_path 
+------------
+ t
+(1 row)
+
+SELECT t.reltablespace = c.reltablespace AS same_tablespace
+  FROM pg_class c, LATERAL pg_global_temp_relation_info(c.oid) t
+ WHERE c.oid = 'gtt1'::regclass;
+ same_tablespace 
+-----------------
+ t
+(1 row)
+
+\c
+SET search_path = global_temp_tests;
+RESET ROLE;
+DROP TABLESPACE regress_global_temp_tblspc; -- fail
+ERROR:  tablespace "regress_global_temp_tblspc" cannot be dropped because some objects depend on it
+DETAIL:  tablespace for table gtt1
+tablespace for index gtt1_pkey
+SET ROLE regress_global_temp_user;
+-- DISCARD of a relation in a non-default tablespace
+INSERT INTO gtt1 VALUES (1);
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+INSERT INTO gtt1 VALUES (2);
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | new
+ gtt1_pkey | t           | t        | new
+(2 rows)
+
+DISCARD GLOBAL TEMP;
+COMMIT;
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+DROP TABLE gtt1;
+--
+-- Commands not supported for global temporary tables
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
+INSERT INTO gtt1 VALUES (1);
+TRUNCATE gtt1; -- fail
+ERROR:  cannot truncate global temporary table "gtt1"
+HINT:  Use DELETE instead.
+REPACK gtt1; -- fail
+ERROR:  cannot execute REPACK on global temporary table "gtt1"
+CLUSTER gtt1 USING gtt1_pkey; -- fail
+ERROR:  cannot execute CLUSTER on global temporary table "gtt1"
+VACUUM FULL gtt1; -- skipped with a warning
+WARNING:  skipping "gtt1" --- VACUUM FULL is not supported for global temporary tables
+VACUUM (FULL, ANALYZE) gtt1; -- skips the VACUUM FULL, but analyzes
+WARNING:  skipping "gtt1" --- VACUUM FULL is not supported for global temporary tables
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+         1
+(1 row)
+
+SELECT * FROM gtt1;
+ a 
+---
+ 1
+(1 row)
+
+DROP TABLE gtt1;
+-- Autovacuum ignores global temporary tables
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+CREATE TABLE perm1 (a int);
+SELECT relname FROM pg_stat_autovacuum_scores
+ WHERE schemaname = 'global_temp_tests' ORDER BY 1;
+ relname 
+---------
+ perm1
+(1 row)
+
+DROP TABLE gtt1, perm1;
+--
+-- Views, materialized views, and functions using global temporary tables
+-- are not temporary, because global temporary tables are never dropped
+-- automatically
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 VALUES (1);
+CREATE VIEW gtt1_view AS SELECT * FROM gtt1;
+CREATE MATERIALIZED VIEW gtt1_mv AS SELECT * FROM gtt1;
+CREATE FUNCTION gtt1_count() RETURNS bigint
+  BEGIN ATOMIC SELECT count(*) FROM gtt1; END;
+SELECT c.relname, c.relpersistence, n.nspname = 'global_temp_tests' AS in_schema
+  FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE c.relname IN ('gtt1_view', 'gtt1_mv') ORDER BY 1;
+  relname  | relpersistence | in_schema 
+-----------+----------------+-----------
+ gtt1_mv   | p              | t
+ gtt1_view | p              | t
+(2 rows)
+
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt1_view;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt1_mv;
+ a 
+---
+ 1
+(1 row)
+
+SELECT gtt1_count();
+ gtt1_count 
+------------
+          0
+(1 row)
+
+INSERT INTO gtt1 VALUES (2), (3);
+SELECT * FROM gtt1_view;
+ a 
+---
+ 2
+ 3
+(2 rows)
+
+SELECT gtt1_count();
+ gtt1_count 
+------------
+          2
+(1 row)
+
+REFRESH MATERIALIZED VIEW gtt1_mv;
+SELECT * FROM gtt1_mv;
+ a 
+---
+ 2
+ 3
+(2 rows)
+
+DROP TABLE gtt1 CASCADE;
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to view gtt1_view
+drop cascades to materialized view gtt1_mv
+drop cascades to function gtt1_count()
+--
+-- Relation statistics are session-local
+--
+-- CREATE INDEX, ANALYZE and VACUUM update the session-local stats, not
+-- pg_class
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 SELECT * FROM generate_series(1, 100);
+SELECT * FROM gtt_stats('gtt1');
+ rel  | global_relpages | global_reltuples | local_relpages | local_reltuples 
+------+-----------------+------------------+----------------+-----------------
+ gtt1 |               0 |               -1 | 0              |              -1
+(1 row)
+
+CREATE INDEX gtt1_a_idx ON gtt1 (a);
+SELECT * FROM gtt_stats('gtt1', 'gtt1_a_idx');
+    rel     | global_relpages | global_reltuples | local_relpages | local_reltuples 
+------------+-----------------+------------------+----------------+-----------------
+ gtt1       |               0 |               -1 | non-zero       |             100
+ gtt1_a_idx |               0 |                0 | non-zero       |             100
+(2 rows)
+
+INSERT INTO gtt1 SELECT * FROM generate_series(101, 300);
+ANALYZE gtt1;
+SELECT * FROM gtt_stats('gtt1', 'gtt1_a_idx');
+    rel     | global_relpages | global_reltuples | local_relpages | local_reltuples 
+------------+-----------------+------------------+----------------+-----------------
+ gtt1       |               0 |               -1 | non-zero       |             300
+ gtt1_a_idx |               0 |                0 | non-zero       |             300
+(2 rows)
+
+DELETE FROM gtt1 WHERE a % 2 = 0;
+VACUUM gtt1;
+SELECT * FROM gtt_stats('gtt1', 'gtt1_a_idx');
+    rel     | global_relpages | global_reltuples | local_relpages | local_reltuples 
+------------+-----------------+------------------+----------------+-----------------
+ gtt1       |               0 |               -1 | non-zero       |             150
+ gtt1_a_idx |               0 |                0 | non-zero       |             150
+(2 rows)
+
+SELECT row_estimate('SELECT * FROM gtt1');
+ row_estimate 
+--------------
+          150
+(1 row)
+
+SELECT relallvisible > 0 AS all_visible
+  FROM pg_global_temp_relation_info('gtt1');
+ all_visible 
+-------------
+ t
+(1 row)
+
+-- A new session starts with no stats
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt_stats('gtt1', 'gtt1_a_idx');
+    rel     | global_relpages | global_reltuples | local_relpages | local_reltuples 
+------------+-----------------+------------------+----------------+-----------------
+ gtt1       |               0 |               -1 |                |                
+ gtt1_a_idx |               0 |                0 |                |                
+(2 rows)
+
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM gtt_stats('gtt1', 'gtt1_a_idx');
+    rel     | global_relpages | global_reltuples | local_relpages | local_reltuples 
+------------+-----------------+------------------+----------------+-----------------
+ gtt1       |               0 |               -1 | 0              |              -1
+ gtt1_a_idx |               0 |                0 | 0              |               0
+(2 rows)
+
+DROP TABLE gtt1;
+-- ANALYZE updates stats in place (non-transactionally), unless they have
+-- already been updated in the current transaction
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 VALUES (0);
+ANALYZE gtt1;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+         1
+(1 row)
+
+BEGIN;
+INSERT INTO gtt1 SELECT * FROM generate_series(1, 100);
+ANALYZE gtt1;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+       101
+(1 row)
+
+ROLLBACK;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+       101
+(1 row)
+
+SELECT row_estimate('SELECT * FROM gtt1');
+ row_estimate 
+--------------
+          101
+(1 row)
+
+BEGIN;
+SAVEPOINT sp;
+INSERT INTO gtt1 SELECT * FROM generate_series(1, 100);
+ANALYZE gtt1;
+ROLLBACK TO sp;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+       101
+(1 row)
+
+COMMIT;
+BEGIN;
+DISCARD GLOBAL TEMP; -- transactional update
+INSERT INTO gtt1 SELECT * FROM generate_series(1, 50);
+ANALYZE gtt1;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+        50
+(1 row)
+
+ROLLBACK;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+       101
+(1 row)
+
+BEGIN;
+CREATE INDEX gtt1_a_idx ON gtt1 (a); -- in-place, as for permanent tables
+INSERT INTO gtt1 SELECT * FROM generate_series(1, 50);
+ANALYZE gtt1;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+        51
+(1 row)
+
+ROLLBACK;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+        51
+(1 row)
+
+DROP TABLE gtt1;
+-- Stats for partitioned tables
+CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY RANGE (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES FROM (0) TO (100);
+CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES FROM (100) TO (200);
+INSERT INTO gtt1 SELECT * FROM generate_series(0, 149);
+ANALYZE gtt1;
+SELECT * FROM gtt_stats('gtt1', 'gtt1_p1', 'gtt1_p2');
+   rel   | global_relpages | global_reltuples | local_relpages | local_reltuples 
+---------+-----------------+------------------+----------------+-----------------
+ gtt1    |               0 |               -1 | -1             |             150
+ gtt1_p1 |               0 |               -1 | non-zero       |             100
+ gtt1_p2 |               0 |               -1 | non-zero       |              50
+(3 rows)
+
+-- DISCARD resets the stats
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_stats('gtt1', 'gtt1_p1', 'gtt1_p2');
+   rel   | global_relpages | global_reltuples | local_relpages | local_reltuples 
+---------+-----------------+------------------+----------------+-----------------
+ gtt1    |               0 |               -1 |                |                
+ gtt1_p1 |               0 |               -1 |                |                
+ gtt1_p2 |               0 |               -1 |                |                
+(3 rows)
+
+-- but if the partitioned table is analyzed again in the same transaction,
+-- its stats are kept
+BEGIN;
+DISCARD GLOBAL TEMP;
+INSERT INTO gtt1 SELECT * FROM generate_series(0, 9);
+ANALYZE gtt1;
+SELECT * FROM gtt_stats('gtt1', 'gtt1_p1', 'gtt1_p2');
+   rel   | global_relpages | global_reltuples | local_relpages | local_reltuples 
+---------+-----------------+------------------+----------------+-----------------
+ gtt1    |               0 |               -1 | -1             |              10
+ gtt1_p1 |               0 |               -1 | non-zero       |              10
+ gtt1_p2 |               0 |               -1 | 0              |               0
+(3 rows)
+
+COMMIT;
+SELECT * FROM gtt_stats('gtt1', 'gtt1_p1', 'gtt1_p2');
+   rel   | global_relpages | global_reltuples | local_relpages | local_reltuples 
+---------+-----------------+------------------+----------------+-----------------
+ gtt1    |               0 |               -1 | -1             |              10
+ gtt1_p1 |               0 |               -1 | non-zero       |              10
+ gtt1_p2 |               0 |               -1 | 0              |               0
+(3 rows)
+
+DROP TABLE gtt1;
+-- Setting relation stats manually
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 SELECT * FROM generate_series(1, 10);
+ANALYZE gtt1;
+SELECT pg_restore_relation_stats(
+  'schemaname', 'global_temp_tests',
+  'relname', 'gtt1',
+  'relpages', 5,
+  'reltuples', 150::real,
+  'relallvisible', 4,
+  'relallfrozen', 3);
+ pg_restore_relation_stats 
+---------------------------
+ t
+(1 row)
+
+SELECT relpages, reltuples, relallvisible, relallfrozen
+  FROM pg_class WHERE oid = 'gtt1'::regclass;
+ relpages | reltuples | relallvisible | relallfrozen 
+----------+-----------+---------------+--------------
+        0 |        -1 |             0 |            0
+(1 row)
+
+SELECT relpages, reltuples, relallvisible, relallfrozen
+  FROM pg_global_temp_relation_info('gtt1');
+ relpages | reltuples | relallvisible | relallfrozen 
+----------+-----------+---------------+--------------
+        5 |       150 |             4 |            3
+(1 row)
+
+SELECT row_estimate('SELECT * FROM gtt1');
+ row_estimate 
+--------------
+           30
+(1 row)
+
+SELECT pg_clear_relation_stats('global_temp_tests', 'gtt1');
+ pg_clear_relation_stats 
+-------------------------
+ 
+(1 row)
+
+SELECT relpages, reltuples, relallvisible, relallfrozen
+  FROM pg_class WHERE oid = 'gtt1'::regclass;
+ relpages | reltuples | relallvisible | relallfrozen 
+----------+-----------+---------------+--------------
+        0 |        -1 |             0 |            0
+(1 row)
+
+SELECT relpages, reltuples, relallvisible, relallfrozen
+  FROM pg_global_temp_relation_info('gtt1');
+ relpages | reltuples | relallvisible | relallfrozen 
+----------+-----------+---------------+--------------
+        0 |        -1 |             0 |            0
+(1 row)
+
+BEGIN;
+SELECT pg_restore_relation_stats(
+  'schemaname', 'global_temp_tests',
+  'relname', 'gtt1',
+  'reltuples', 99::real);
+ pg_restore_relation_stats 
+---------------------------
+ t
+(1 row)
+
+ROLLBACK;
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1'); -- transactional
+ reltuples 
+-----------
+        -1
+(1 row)
+
+DROP TABLE gtt1;
+-- Column and extended stats are not supported yet: ANALYZE skips them, and
+-- they cannot be set manually
+CREATE GLOBAL TEMP TABLE gtt1 (a int, b int, c int);
+INSERT INTO gtt1
+  SELECT x, floor(sqrt(x)), floor(sqrt(x)) + 100 FROM generate_series(36, 99) x;
+CREATE STATISTICS gtt1_stats ON b, c FROM gtt1;
+ANALYZE gtt1;
+SELECT count(*) FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1';
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM pg_stats_ext
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1';
+ count 
+-------
+     0
+(1 row)
+
+SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+ reltuples 
+-----------
+        64
+(1 row)
+
+SELECT pg_restore_attribute_stats(
+  'schemaname', 'global_temp_tests',
+  'relname', 'gtt1',
+  'attname', 'a',
+  'inherited', false,
+  'null_frac', 0.5::real); -- fail
+ERROR:  cannot modify column or extended statistics of global temporary relation "gtt1"
+SELECT pg_clear_attribute_stats('global_temp_tests', 'gtt1', 'a', false); -- fail
+ERROR:  cannot modify column or extended statistics of global temporary relation "gtt1"
+SELECT pg_clear_extended_stats('global_temp_tests', 'gtt1',
+                               'global_temp_tests', 'gtt1_stats', false); -- fail
+ERROR:  cannot modify column or extended statistics of global temporary relation "gtt1"
+DROP TABLE gtt1;
+-- ANALYZE of a permanent table does not sample global temporary children
+CREATE TABLE perm_parent (a int);
+CREATE GLOBAL TEMP TABLE gtt1 () INHERITS (perm_parent);
+INSERT INTO perm_parent SELECT generate_series(1, 10);
+INSERT INTO gtt1 SELECT generate_series(1, 100);
+ANALYZE perm_parent;
+SELECT count(*) FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'perm_parent' AND inherited;
+ count 
+-------
+     1
+(1 row)
+
+SELECT max(x) FROM (SELECT unnest(histogram_bounds::text::int[]) x FROM pg_stats
+                     WHERE schemaname = 'global_temp_tests' AND tablename = 'perm_parent'
+                       AND inherited) s;
+ max 
+-----
+  10
+(1 row)
+
+DROP TABLE perm_parent CASCADE;
+NOTICE:  drop cascades to table gtt1
+--
+-- Frozen XIDs: global_temp_frozenxid and global_temp_minmxid in
+-- pg_stat_activity
+--
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 VALUES (1);
+-- Only visible with suitable privileges
+SELECT global_temp_frozenxid, global_temp_minmxid
+  FROM pg_stat_activity WHERE pid = pg_backend_pid();
+ global_temp_frozenxid | global_temp_minmxid 
+-----------------------+---------------------
+                       |                    
+(1 row)
+
+RESET ROLE;
+GRANT pg_read_all_stats TO regress_global_temp_user;
+SET ROLE regress_global_temp_user;
+SELECT * FROM frozen_xids_check();
+ xid_diff | mxid_diff 
+----------+-----------
+        0 |         0
+(1 row)
+
+DROP TABLE gtt1;
+-- They are lowered immediately when a relation acquires data, but only
+-- advanced at the end of the transaction
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+CREATE VIEW my_frozen_xids AS
+  SELECT global_temp_frozenxid IS NOT NULL AS has_xid,
+         global_temp_minmxid IS NOT NULL AS has_mxid
+    FROM pg_stat_activity WHERE pid = pg_backend_pid();
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ f       | f
+(1 row)
+
+BEGIN;
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+SELECT * FROM my_frozen_xids; -- no data yet
+ has_xid | has_mxid 
+---------+----------
+ f       | f
+(1 row)
+
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ t       | t
+(1 row)
+
+ROLLBACK;
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ f       | f
+(1 row)
+
+BEGIN;
+SAVEPOINT sp;
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ t       | t
+(1 row)
+
+ROLLBACK TO sp;
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ t       | t
+(1 row)
+
+COMMIT;
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ f       | f
+(1 row)
+
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ t       | t
+(1 row)
+
+SELECT * FROM frozen_xids_check();
+ xid_diff | mxid_diff 
+----------+-----------
+        0 |         0
+(1 row)
+
+BEGIN;
+SAVEPOINT sp;
+DROP TABLE gtt1;
+ROLLBACK TO sp;
+COMMIT;
+SELECT * FROM frozen_xids_check();
+ xid_diff | mxid_diff 
+----------+-----------
+        0 |         0
+(1 row)
+
+BEGIN;
+DELETE FROM gtt1;
+VACUUM gtt1; -- fail (in transaction block)
+ERROR:  VACUUM cannot run inside a transaction block
+ROLLBACK;
+DELETE FROM gtt1;
+VACUUM gtt1;
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ f       | f
+(1 row)
+
+INSERT INTO gtt1 VALUES (1);
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ t       | t
+(1 row)
+
+DISCARD GLOBAL TEMP;
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ f       | f
+(1 row)
+
+INSERT INTO gtt1 VALUES (1);
+DROP TABLE gtt1;
+SELECT * FROM my_frozen_xids;
+ has_xid | has_mxid 
+---------+----------
+ f       | f
+(1 row)
+
+DROP VIEW my_frozen_xids;
+--
+-- DISCARD
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+CREATE GLOBAL TEMP TABLE gtt2 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt2_p1 PARTITION OF gtt2 FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt2_p2 PARTITION OF gtt2 FOR VALUES IN (2);
+CREATE VIEW gtt_list AS
+  SELECT c.relname, t.has_data, t.relfilenode = c.relfilenode AS default_relfilenode
+    FROM pg_global_temp_relations() t JOIN pg_class c ON c.oid = t.oid
+   WHERE c.relnamespace = 'global_temp_tests'::regnamespace;
+CREATE FUNCTION gtt_fill() RETURNS void
+LANGUAGE sql AS
+$$
+  INSERT INTO gtt1 VALUES (1, 'Row 1'), (2, 'Row 2');
+  INSERT INTO gtt2 VALUES (1, 'Row 1'), (2, 'Row 2');
+$$;
+-- DISCARD GLOBAL TEMP removes all data and storage
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+SELECT * FROM gtt_list ORDER BY 1;
+   relname    | has_data | default_relfilenode 
+--------------+----------+---------------------
+ gtt1         | t        | t
+ gtt1_pkey    | t        | t
+ gtt2         | f        | t
+ gtt2_p1      | t        | t
+ gtt2_p1_pkey | t        | t
+ gtt2_p2      | t        | t
+ gtt2_p2_pkey | t        | t
+ gtt2_pkey    | f        | t
+(8 rows)
+
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_list ORDER BY 1;
+ relname | has_data | default_relfilenode 
+---------+----------+---------------------
+(0 rows)
+
+SELECT relname, pg_relation_size(oid) FROM pg_class
+ WHERE relname ~ '^gtt[12]' AND relkind = 'r' ORDER BY 1;
+ relname | pg_relation_size 
+---------+------------------
+ gtt1    |                0
+ gtt2_p1 |                0
+ gtt2_p2 |                0
+(3 rows)
+
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+SELECT * FROM gtt2;
+ a | b 
+---+---
+(0 rows)
+
+SELECT * FROM gtt_list ORDER BY 1; -- reopened with default relfilenodes
+   relname    | has_data | default_relfilenode 
+--------------+----------+---------------------
+ gtt1         | f        | t
+ gtt1_pkey    | t        | t
+ gtt2         | f        | t
+ gtt2_p1      | f        | t
+ gtt2_p1_pkey | t        | t
+ gtt2_p2      | f        | t
+ gtt2_p2_pkey | t        | t
+ gtt2_pkey    | f        | t
+(8 rows)
+
+-- DISCARD GLOBAL TEMPORARY and DISCARD ALL do the same, DISCARD TEMP doesn't
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+DISCARD TEMP;
+SELECT count(*) FROM gtt1;
+ count 
+-------
+     2
+(1 row)
+
+DISCARD GLOBAL TEMPORARY;
+SELECT count(*) FROM gtt1;
+ count 
+-------
+     0
+(1 row)
+
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+DISCARD ALL;
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT count(*) FROM gtt1;
+ count 
+-------
+     0
+(1 row)
+
+SELECT * FROM gtt_list ORDER BY 1;
+  relname  | has_data | default_relfilenode 
+-----------+----------+---------------------
+ gtt1      | f        | t
+ gtt1_pkey | t        | t
+(2 rows)
+
+-- Reopening in the same transaction gives new relfilenodes
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+SELECT * FROM gtt_list ORDER BY 1;
+   relname    | has_data | default_relfilenode 
+--------------+----------+---------------------
+ gtt1         | t        | f
+ gtt1_pkey    | t        | f
+ gtt2         | f        | t
+ gtt2_p1      | t        | f
+ gtt2_p1_pkey | t        | f
+ gtt2_p2      | t        | f
+ gtt2_p2_pkey | t        | f
+(7 rows)
+
+COMMIT;
+SELECT * FROM gtt1;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+SELECT * FROM gtt2;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+SELECT * FROM gtt_list ORDER BY 1;
+   relname    | has_data | default_relfilenode 
+--------------+----------+---------------------
+ gtt1         | t        | f
+ gtt1_pkey    | t        | f
+ gtt2         | f        | t
+ gtt2_p1      | t        | f
+ gtt2_p1_pkey | t        | f
+ gtt2_p2      | t        | f
+ gtt2_p2_pkey | t        | f
+ gtt2_pkey    | f        | t
+(8 rows)
+
+-- Rollback of DISCARD
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_list ORDER BY 1;
+   relname    | has_data | default_relfilenode 
+--------------+----------+---------------------
+ gtt1         | f        | f
+ gtt1_pkey    | f        | f
+ gtt2         | f        | t
+ gtt2_p1      | f        | f
+ gtt2_p1_pkey | f        | f
+ gtt2_p2      | f        | f
+ gtt2_p2_pkey | f        | f
+ gtt2_pkey    | f        | t
+(8 rows)
+
+ROLLBACK;
+SELECT * FROM gtt1;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+ROLLBACK;
+SELECT * FROM gtt1;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+BEGIN;
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+ROLLBACK TO sp;
+SELECT * FROM gtt1;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP;
+RELEASE sp;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+ROLLBACK;
+SELECT * FROM gtt1;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+BEGIN;
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP;
+RELEASE sp;
+COMMIT;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+SELECT * FROM gtt_list ORDER BY 1;
+  relname  | has_data | default_relfilenode 
+-----------+----------+---------------------
+ gtt1      | f        | t
+ gtt1_pkey | t        | t
+(2 rows)
+
+-- Repeated DISCARD at different subtransaction levels
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_list ORDER BY 1;
+   relname    | has_data | default_relfilenode 
+--------------+----------+---------------------
+ gtt1         | f        | f
+ gtt1_pkey    | f        | f
+ gtt2         | f        | t
+ gtt2_p1      | f        | f
+ gtt2_p1_pkey | f        | f
+ gtt2_p2      | f        | f
+ gtt2_p2_pkey | f        | f
+(7 rows)
+
+RELEASE sp;
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt1;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+SELECT * FROM gtt_list ORDER BY 1;
+   relname    | has_data | default_relfilenode 
+--------------+----------+---------------------
+ gtt1         | t        | f
+ gtt1_pkey    | t        | f
+ gtt2_p1      | t        | f
+ gtt2_p1_pkey | t        | f
+ gtt2_p2      | t        | f
+ gtt2_p2_pkey | t        | f
+(6 rows)
+
+DISCARD GLOBAL TEMP;
+-- DISCARD is not allowed if any relation is in use by an active query or an
+-- open cursor, or has pending trigger events
+CREATE FUNCTION gtt_discard() RETURNS int
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  DISCARD GLOBAL TEMP;
+  RETURN 1;
+END;
+$$;
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+SELECT gtt_discard() FROM gtt1; -- fail
+ERROR:  cannot DISCARD GLOBAL TEMP "gtt1" because it is being used by active queries in this session
+CONTEXT:  SQL statement "DISCARD GLOBAL TEMP"
+PL/pgSQL function gtt_discard() line 3 at SQL statement
+UPDATE gtt1 SET a = a + gtt_discard(); -- fail
+ERROR:  cannot DISCARD GLOBAL TEMP "gtt1" because it is being used by active queries in this session
+CONTEXT:  SQL statement "DISCARD GLOBAL TEMP"
+PL/pgSQL function gtt_discard() line 3 at SQL statement
+INSERT INTO gtt1 SELECT x + gtt_discard() FROM generate_series(10, 20) x; -- fail
+ERROR:  cannot DISCARD GLOBAL TEMP "gtt1" because it is being used by active queries in this session
+CONTEXT:  SQL statement "DISCARD GLOBAL TEMP"
+PL/pgSQL function gtt_discard() line 3 at SQL statement
+SELECT gtt_discard() FROM gtt2 WHERE a = 2; -- fail
+ERROR:  cannot DISCARD GLOBAL TEMP "gtt2_p2" because it is being used by active queries in this session
+CONTEXT:  SQL statement "DISCARD GLOBAL TEMP"
+PL/pgSQL function gtt_discard() line 3 at SQL statement
+BEGIN;
+DECLARE c CURSOR FOR SELECT * FROM gtt1 ORDER BY a;
+FETCH c;
+ a |   b   
+---+-------
+ 1 | Row 1
+(1 row)
+
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP; -- fail
+ERROR:  cannot DISCARD GLOBAL TEMP "gtt1" because it is being used by active queries in this session
+ROLLBACK TO sp;
+FETCH c;
+ a |   b   
+---+-------
+ 2 | Row 2
+(1 row)
+
+CLOSE c;
+COMMIT;
+CREATE GLOBAL TEMP TABLE gtt3 (a int REFERENCES gtt1 DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO gtt3 VALUES (1);
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP; -- fail
+ERROR:  cannot DISCARD GLOBAL TEMP "gtt3" because it has pending trigger events
+ROLLBACK TO sp;
+SET CONSTRAINTS ALL IMMEDIATE;
+DISCARD GLOBAL TEMP;
+COMMIT;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+SELECT gtt_discard();
+ gtt_discard 
+-------------
+           1
+(1 row)
+
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+-- DISCARD ALL closes any cursors first
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+DECLARE c CURSOR WITH HOLD FOR SELECT * FROM gtt1 ORDER BY a;
+DISCARD ALL;
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+DROP TABLE gtt3;
+DROP FUNCTION gtt_discard();
+-- DISCARD skips relations dropped in the current transaction
+SELECT gtt_fill();
+ gtt_fill 
+----------
+ 
+(1 row)
+
+BEGIN;
+DROP TABLE gtt2;
+DISCARD GLOBAL TEMP;
+ROLLBACK;
+SELECT * FROM gtt2;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+BEGIN;
+SAVEPOINT sp;
+DROP TABLE gtt2;
+DISCARD GLOBAL TEMP;
+ROLLBACK TO sp;
+SELECT * FROM gtt2;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+COMMIT;
+DROP VIEW gtt_list;
+DROP FUNCTION gtt_fill();
+DROP TABLE gtt1, gtt2;
+--
+-- Clean up
+--
+RESET ROLE;
+DROP TABLESPACE regress_global_temp_tblspc;
+DROP SCHEMA global_temp_tests CASCADE;
+NOTICE:  drop cascades to 4 other objects
+DETAIL:  drop cascades to function gtt_state(regclass[])
+drop cascades to function gtt_stats(regclass[])
+drop cascades to function row_estimate(text)
+drop cascades to function frozen_xids_check()
+DROP OWNED BY regress_global_temp_user;
+DROP ROLE regress_global_temp_user;
