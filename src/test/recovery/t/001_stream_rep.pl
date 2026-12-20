@@ -51,6 +51,9 @@ $node_primary->safe_psql('postgres',
 
 $node_primary->safe_psql(
 	'postgres', q{
+CREATE GLOBAL TEMP TABLE gtt (a int);
+INSERT INTO gtt VALUES (1);
+
 CREATE TABLE user_logins(id serial, who text);
 
 CREATE FUNCTION on_login_proc() RETURNS EVENT_TRIGGER AS $$
@@ -86,6 +89,16 @@ $result = $node_standby_1->safe_psql('postgres',
 	"SELECT count(*) FROM pg_stat_recovery WHERE promote_triggered IS NOT NULL"
 );
 is($result, qq(1), 'check recovery state on standby 1');
+
+# Global temporary table should be empty on standbys (see also
+# 062_global_temp.pl)
+$result = $node_standby_1->safe_psql('postgres', 'SELECT count(*) FROM gtt');
+is($result, qq(0), 'GTT is empty on standby 1');
+
+$result = $node_standby_2->safe_psql('postgres', 'SELECT count(*) FROM gtt');
+is($result, qq(0), 'GTT is empty on standby 2');
+
+my ($ret, $stdout, $stderr);
 
 # Likewise, but for a sequence
 $node_primary->safe_psql('postgres',
@@ -145,6 +158,18 @@ is($node_standby_1->psql('postgres', 'INSERT INTO tab_int VALUES (1)'),
 	3, 'read-only queries on standby 1');
 is($node_standby_2->psql('postgres', 'INSERT INTO tab_int VALUES (1)'),
 	3, 'read-only queries on standby 2');
+
+# Test pg_relation_size() and pg_total_relation_size() on GTT on standby
+$result =
+  $node_standby_1->safe_psql('postgres', "SELECT pg_relation_size('gtt')");
+is($result, qq(0), 'check pg_relation_size(GTT) on standby 1');
+
+$result = $node_standby_1->safe_psql(
+	'postgres', q{
+SELECT SUM(pg_total_relation_size(oid)) > 0
+FROM pg_class WHERE relkind='r'
+});
+is($result, qq(t), 'check pg_total_relation_size(*) on standby 1');
 
 # Tests for connection parameter target_session_attrs
 note "testing connection parameter \"target_session_attrs\"";
@@ -293,7 +318,7 @@ my $connstr_rep = "$connstr_common replication=1";
 my $connstr_db = "$connstr_common replication=database dbname=postgres";
 
 # Test SHOW ALL
-my ($ret, $stdout, $stderr) = $node_primary->psql(
+($ret, $stdout, $stderr) = $node_primary->psql(
 	'postgres', 'SHOW ALL;',
 	on_error_die => 1,
 	extra_params => [ '--dbname' => $connstr_rep ]);

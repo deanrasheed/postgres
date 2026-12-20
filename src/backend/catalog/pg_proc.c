@@ -694,6 +694,12 @@ ProcedureCreate(const char *procedureName,
 	 * to a dependency on a temp object.  However, do not complain when a
 	 * function created in our own pg_temp namespace refers to other objects
 	 * in that namespace, since then they'll have similar lifespans anyway.
+	 *
+	 * Note: find_temp_object() does not include global temporary tables.
+	 * That's correct for our purposes because such tables persist after
+	 * session exit, and so are not a problem.  Also, it does not include
+	 * temporary inheritance children.  Again that's correct, because if the
+	 * child goes away at session exit, it does not affect the parent.
 	 */
 	if (find_temp_object(addrs, isTempNamespace(procNamespace), &temp_object))
 		ereport(NOTICE,

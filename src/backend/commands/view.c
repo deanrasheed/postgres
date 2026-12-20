@@ -477,10 +477,25 @@ DefineView(ViewStmt *stmt, const char *queryString,
 				 errmsg("views cannot be unlogged because they do not have storage")));
 
 	/*
+	 * Global temporary views are not sensible either.  This used to generate
+	 * a warning in the parser, but now we raise an error.
+	 */
+	if (stmt->view->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		ereport(ERROR,
+				(errcode(ERRCODE_SYNTAX_ERROR),
+				 errmsg("views cannot be global temporary because they do not have storage")));
+
+	/*
 	 * If the user didn't explicitly ask for a temporary view, check whether
 	 * we need one implicitly.  We allow TEMP to be inserted automatically as
 	 * long as the CREATE command is consistent with that --- no explicit
 	 * schema name.
+	 *
+	 * Note: query_uses_temp_object() does not include global temporary
+	 * tables.  That's correct for our purposes because such tables persist
+	 * after session exit, and so will not break the view.  Also, it does not
+	 * include temporary inheritance children.  Again that's correct, because
+	 * if the child goes away at session exit, it does not affect the parent.
 	 */
 	view = copyObject(stmt->view);	/* don't corrupt original command */
 	if (view->relpersistence == RELPERSISTENCE_PERMANENT

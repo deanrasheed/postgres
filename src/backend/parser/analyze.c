@@ -3198,12 +3198,20 @@ transformCreateTableAsStmt(ParseState *pstate, CreateTableAsStmt *stmt)
 		 * Check whether any temporary database objects are used in the
 		 * creation query. It would be hard to refresh data or incrementally
 		 * maintain it if a source disappeared.
+		 *
+		 * Note: We intentionally allow materialized views to select from
+		 * global temporary tables, because such tables do not disappear at
+		 * session exit.  Thus query_uses_temp_object() does what we want ---
+		 * it does not include global temporary tables.  Also, it does not
+		 * include temporary inheritance children.  Again that's what we want,
+		 * because if the child goes away at session exit, it does not affect
+		 * the parent.
 		 */
 		if (query_uses_temp_object(query, &temp_object))
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("materialized views must not use temporary objects"),
-					 errdetail("This view depends on temporary %s.",
+					 errmsg("materialized views must not use local temporary objects"),
+					 errdetail("This view depends on local temporary %s.",
 							   getObjectDescription(&temp_object, false))));
 
 		/*
