@@ -609,16 +609,26 @@
     To track the age of the oldest unfrozen XIDs in a database,
     <command>VACUUM</command> stores XID
     statistics in the system tables <structname>pg_class</structname> and
-    <structname>pg_database</structname>.  In particular,
-    the <structfield>relfrozenxid</structfield> column of a table's
-    <structname>pg_class</structname> row contains the oldest remaining unfrozen
+    <structname>pg_database</structname>, as well as keeping in-memory
+    statistics for global temporary tables, accessible via
+    <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>
+    and <link linkend="pg-stat-activity-view"><structname>pg_stat_activity</structname></link>.
+    For permanent tables, the <structfield>relfrozenxid</structfield>
+    column of the table's <structname>pg_class</structname>
+    row contains the oldest remaining unfrozen
     XID at the end of the most recent <command>VACUUM</command> that successfully
     advanced <structfield>relfrozenxid</structfield> (typically the most recent
-    aggressive VACUUM).  Similarly, the
+    aggressive VACUUM).  In addition, for each active backend, the
+    <structfield>global_temp_frozenxid</structfield> column of
+    <structname>pg_stat_activity</structname> contains the minimum
+    <structfield>relfrozenxid</structfield> over all global temporary tables
+    being used by that backend.  Similarly, the
     <structfield>datfrozenxid</structfield> column of a database's
     <structname>pg_database</structname> row is a lower bound on the unfrozen XIDs
-    appearing in that database &mdash; it is just the minimum of the
-    per-table <structfield>relfrozenxid</structfield> values within the database.
+    appearing in that database &mdash; it is the minimum of the per-table
+    <structfield>relfrozenxid</structfield> values within the database,
+    including all global temporary tables being used by backends connected
+    to the database.
     A convenient way to
     examine this information is to execute queries such as:
 
@@ -628,6 +638,10 @@ SELECT c.oid::regclass AS table_name,
 FROM pg_class c
 LEFT JOIN pg_class t ON c.reltoastrelid = t.oid
 WHERE c.relkind IN ('r', 'm');
+
+SELECT pid, age(global_temp_frozenxid)
+FROM pg_stat_activity
+WHERE datname = current_database();
 
 SELECT datname, age(datfrozenxid) FROM pg_database;
 </programlisting>
@@ -810,6 +824,10 @@ HINT:  Execute a database-wide VACUUM in that database.
      vacuum means that only those pages which are known to be all-frozen will
      be skipped.  <function>mxid_age()</function> can be used on
      <structname>pg_class</structname>.<structfield>relminmxid</structfield> to find its age.
+     For a global temporary table, use the <structfield>relminmxid</structfield>
+     value returned by
+     <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>
+     instead.
     </para>
 
     <para>
@@ -970,7 +988,10 @@ vacuum threshold = Minimum(vacuum max threshold, vacuum base threshold + vacuum 
     the vacuum scale factor is
     <xref linkend="guc-autovacuum-vacuum-scale-factor"/>,
     and the number of tuples is
-    <structname>pg_class</structname>.<structfield>reltuples</structfield>.
+    <structname>pg_class</structname>.<structfield>reltuples</structfield>,
+    or the <structfield>reltuples</structfield> value returned by
+    <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
+    for a global temporary table.
    </para>
 
    <para>
@@ -985,8 +1006,14 @@ vacuum insert threshold = vacuum base insert threshold + vacuum insert scale fac
     <xref linkend="guc-autovacuum-vacuum-insert-scale-factor"/>,
     the number of tuples is
     <structname>pg_class</structname>.<structfield>reltuples</structfield>,
+    or the <structfield>reltuples</structfield> value returned by
+    <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
+    for a global temporary table,
     and the percent of the table not frozen is
-    <literal>1 - pg_class.relallfrozen / pg_class.relpages</literal>.
+    <literal>1 - pg_class.relallfrozen / pg_class.relpages</literal>,
+    or the equivalent formula based on the values returned by
+    <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
+    for a global temporary table.
     Such vacuums may allow portions of the table to be marked as
     <firstterm>all visible</firstterm> and also allow tuples to be frozen, which
     can reduce the work required in subsequent vacuums.

@@ -1148,6 +1148,7 @@ GistTsVectorOptions
 GistVacState
 GlobalChannelEntry
 GlobalChannelKey
+GlobalTempRelShmemControl
 GlobalTransaction
 GlobalTransactionData
 GlobalVisHorizonKind
@@ -1171,6 +1172,12 @@ GroupingSet
 GroupingSetData
 GroupingSetKind
 GroupingSetsPath
+GtrEntry
+GtrInfo
+GtrInfoHistory
+GtrSharedUsageEntry
+GtrSharedUsageKey
+GtrStorageEntry
 GucAction
 GucBoolAssignHook
 GucBoolCheckHook

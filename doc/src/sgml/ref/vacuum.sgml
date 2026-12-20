@@ -438,6 +438,14 @@ VACUUM [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <re
    </para>
 
    <para>
+    <command>VACUUM</command> only processes the current session's data in a
+    global temporary table, and skips global temporary tables that have no
+    data in the current session.  <command>VACUUM FULL</command> is not
+    currently supported for global temporary tables, which are skipped (with
+    a warning, if named explicitly).
+   </para>
+
+   <para>
     While <command>VACUUM</command> is running, the <xref
     linkend="guc-search-path"/> is temporarily changed to <literal>pg_catalog,
     pg_temp</literal>.

@@ -1584,6 +1584,12 @@ CREATE PUBLICATION testpub_fortemptbl FOR TABLE testpub_temptbl;
 ERROR:  cannot add relation "testpub_temptbl" to publication
 DETAIL:  This operation is not supported for temporary tables.
 DROP TABLE testpub_temptbl;
+CREATE GLOBAL TEMPORARY TABLE testpub_gtemptbl(a int);
+-- fail - global temporary table
+CREATE PUBLICATION testpub_forgtemptbl FOR TABLE testpub_gtemptbl;
+ERROR:  cannot add relation "testpub_gtemptbl" to publication
+DETAIL:  This operation is not supported for temporary tables.
+DROP TABLE testpub_gtemptbl;
 CREATE UNLOGGED TABLE testpub_unloggedtbl(a int);
 -- fail - unlogged table
 CREATE PUBLICATION testpub_forunloggedtbl FOR TABLE testpub_unloggedtbl;

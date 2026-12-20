@@ -354,6 +354,98 @@
       </row>
 
       <row>
+       <entry id="pg-global-temp-index-info" role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_global_temp_index_info</primary>
+        </indexterm>
+        <function>pg_global_temp_index_info</function> ( <parameter>relation</parameter> <type>regclass</type> )
+        <returnvalue>record</returnvalue>
+        ( <parameter>indisvalid</parameter> <type>boolean</type>,
+        <parameter>indisready</parameter> <type>boolean</type> )
+       </para>
+       <para>
+        Returns the session-local state of a global temporary index.  These
+        values override the corresponding columns of
+        <link linkend="catalog-pg-index"><structname>pg_index</structname></link>
+        in the current session.  <structfield>indisvalid</structfield> is true
+        if the index is valid in the current session, and
+        <structfield>indisready</structfield> is true if it is ready for
+        inserts.  Otherwise <xref linkend="sql-reindex"/> needs to be run to
+        make it usable in the current session (see
+        <xref linkend="sql-createindex"/>).  If the index has not
+        yet been opened in the current session, the values returned are those
+        that it would have if it were opened now.  If the input is not a global
+        temporary index, the values returned are <literal>NULL</literal>.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry id="pg-global-temp-relation-info" role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_global_temp_relation_info</primary>
+        </indexterm>
+        <function>pg_global_temp_relation_info</function> ( <parameter>relation</parameter> <type>regclass</type> )
+        <returnvalue>record</returnvalue>
+        ( <parameter>relfilenode</parameter> <type>oid</type>,
+        <parameter>reltablespace</parameter> <type>oid</type>,
+        <parameter>relpages</parameter> <type>int4</type>,
+        <parameter>reltuples</parameter> <type>float4</type>,
+        <parameter>relallvisible</parameter> <type>int4</type>,
+        <parameter>relallfrozen</parameter> <type>int4</type>,
+        <parameter>relfrozenxid</parameter> <type>xid</type>,
+        <parameter>relminmxid</parameter> <type>xid</type>,
+        <parameter>has_data</parameter> <type>boolean</type> )
+       </para>
+       <para>
+        Returns the session-local state of a global temporary relation used in
+        the current session.  These values override the corresponding columns
+        of <link linkend="catalog-pg-class"><structname>pg_class</structname></link>
+        in the current session.  They initially match the values from
+        <structname>pg_class</structname>, but various commands may cause them
+        to change.  For example, <xref linkend="sql-analyze"/> updates
+        <structfield>relpages</structfield> and
+        <structfield>reltuples</structfield>, and
+        <xref linkend="sql-reindex"/> alters a global temporary index's
+        <structfield>relfilenode</structfield>, without updating
+        <structname>pg_class</structname>.
+        <parameter>has_data</parameter> is true if the relation's storage in
+        the current session is non-empty.  While any other session has data in
+        a global temporary table, commands that would need to check that data,
+        such as some forms of <xref linkend="sql-altertable"/>, are not
+        allowed.  If the input is not a global temporary relation, or that
+        relation has not been used in the current session, the values returned
+        are all <literal>NULL</literal>.
+       </para></entry>
+      </row>
+
+      <row>
+       <entry id="pg-global-temp-relations" role="func_table_entry"><para role="func_signature">
+        <indexterm>
+         <primary>pg_global_temp_relations</primary>
+        </indexterm>
+        <function>pg_global_temp_relations</function> ()
+        <returnvalue>setof record</returnvalue>
+        ( <parameter>oid</parameter> <type>oid</type>,
+        <parameter>relfilenode</parameter> <type>oid</type>,
+        <parameter>reltablespace</parameter> <type>oid</type>,
+        <parameter>relpages</parameter> <type>int4</type>,
+        <parameter>reltuples</parameter> <type>float4</type>,
+        <parameter>relallvisible</parameter> <type>int4</type>,
+        <parameter>relallfrozen</parameter> <type>int4</type>,
+        <parameter>relfrozenxid</parameter> <type>xid</type>,
+        <parameter>relminmxid</parameter> <type>xid</type>,
+        <parameter>has_data</parameter> <type>boolean</type> )
+       </para>
+       <para>
+        Returns the session-local state of all global temporary relations used
+        in the current session.  The <parameter>oid</parameter> column contains
+        the OID of a global temporary relation, and the values in the remaining
+        columns match those returned by
+        <function>pg_global_temp_relation_info</function>.
+       </para></entry>
+      </row>
+
+      <row>
        <entry role="func_table_entry"><para role="func_signature">
         <indexterm>
          <primary>pg_my_temp_schema</primary>

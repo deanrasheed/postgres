@@ -108,6 +108,35 @@ static Datum ind_fetch_func(VacAttrStatsP stats, int rownum, bool *isNull);
  * the name therein for reporting any failure to open/lock the rel; do not
  * use it once we've successfully opened the rel, since it might be stale.
  */
+/*
+ * analyze_lockmode
+ *
+ * Choose the lock mode used by ANALYZE for a relation: AccessShareLock for
+ * a global temporary table, whose statistics are private to this session,
+ * otherwise ShareUpdateExclusiveLock.  The relation may have been dropped
+ * concurrently, in which case the lock mode doesn't matter much, since
+ * vacuum_open_relation() will skip it.
+ */
+static LOCKMODE
+analyze_lockmode(Oid relid)
+{
+	HeapTuple	tuple;
+	LOCKMODE	lockmode = ShareUpdateExclusiveLock;
+
+	if (!OidIsValid(relid))
+		return lockmode;
+
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tuple))
+	{
+		if (((Form_pg_class) GETSTRUCT(tuple))->relpersistence ==
+			RELPERSISTENCE_GLOBAL_TEMP)
+			lockmode = AccessShareLock;
+		ReleaseSysCache(tuple);
+	}
+	return lockmode;
+}
+
 void
 analyze_rel(Oid relid, RangeVar *relation,
 			const VacuumParams *params, List *va_cols, bool in_outer_xact,
@@ -118,6 +147,7 @@ analyze_rel(Oid relid, RangeVar *relation,
 	AcquireSampleRowsFunc acquirefunc = NULL;
 	BlockNumber relpages = 0;
 	bool		stats_imported = false;
+	LOCKMODE	lockmode;
 
 	/* Select logging level */
 	if (params->options & VACOPT_VERBOSE)
@@ -140,11 +170,18 @@ analyze_rel(Oid relid, RangeVar *relation,
 	 * matter if we ever try to accumulate stats on dead tuples.) If the rel
 	 * has been dropped since we last saw it, we don't need to process it.
 	 *
+	 * For a global temporary table, AccessShareLock is sufficient.  ANALYZE
+	 * only reads this session's data and updates this session's private
+	 * statistics, so it cannot conflict with an ANALYZE or VACUUM of the same
+	 * table in another session, and taking a self-conflicting lock would make
+	 * concurrent sessions needlessly wait for one another.
+	 *
 	 * Make sure to generate only logs for ANALYZE in this case.
 	 */
+	lockmode = analyze_lockmode(relid);
 	onerel = vacuum_open_relation(relid, relation, params->options & ~(VACOPT_VACUUM),
 								  params->log_analyze_min_duration >= 0,
-								  ShareUpdateExclusiveLock);
+								  lockmode);
 
 	/* leave if relation could not be opened or locked */
 	if (!onerel)
@@ -162,7 +199,7 @@ analyze_rel(Oid relid, RangeVar *relation,
 										  params->options & ~VACOPT_VACUUM,
 										  false))
 	{
-		relation_close(onerel, ShareUpdateExclusiveLock);
+		relation_close(onerel, lockmode);
 		return;
 	}
 
@@ -174,7 +211,7 @@ analyze_rel(Oid relid, RangeVar *relation,
 	 */
 	if (RELATION_IS_OTHER_TEMP(onerel))
 	{
-		relation_close(onerel, ShareUpdateExclusiveLock);
+		relation_close(onerel, lockmode);
 		return;
 	}
 
@@ -183,7 +220,7 @@ analyze_rel(Oid relid, RangeVar *relation,
 	 */
 	if (RelationGetRelid(onerel) == StatisticRelationId)
 	{
-		relation_close(onerel, ShareUpdateExclusiveLock);
+		relation_close(onerel, lockmode);
 		return;
 	}
 
@@ -267,7 +304,7 @@ analyze_rel(Oid relid, RangeVar *relation,
 				ereport(WARNING,
 						errmsg("skipping \"%s\" --- cannot analyze this foreign table",
 							   RelationGetRelationName(onerel)));
-				relation_close(onerel, ShareUpdateExclusiveLock);
+				relation_close(onerel, lockmode);
 				goto out;
 			}
 		}
@@ -285,7 +322,7 @@ analyze_rel(Oid relid, RangeVar *relation,
 			ereport(WARNING,
 					(errmsg("skipping \"%s\" --- cannot analyze non-tables or special system tables",
 							RelationGetRelationName(onerel))));
-		relation_close(onerel, ShareUpdateExclusiveLock);
+		relation_close(onerel, lockmode);
 		goto out;
 	}
 
@@ -587,8 +624,15 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 	 * each column are stored in a child context.  The calc routines are
 	 * responsible to make sure that whatever they store into the VacAttrStats
 	 * structure is allocated in anl_context.
+	 *
+	 * For a global temporary relation, we only compute relation-level
+	 * statistics (stored in its session-local GtrInfo).  Column-level and
+	 * extended statistics would be written to the shared catalogs
+	 * pg_statistic and pg_statistic_ext_data, making one session's data
+	 * visible to, and used by, all other sessions, so they are not computed
+	 * at all.
 	 */
-	if (numrows > 0)
+	if (numrows > 0 && !RelationIsGlobalTemp(onerel))
 	{
 		MemoryContext col_context,
 					old_context;
@@ -1565,13 +1609,19 @@ acquire_inherited_sample_rows(Relation onerel, int elevel,
 	 * happen despite analyze_rel's relhassubclass check, if table once had a
 	 * child but no longer does.  In that case, we can clear the
 	 * relhassubclass field so as not to make the same mistake again later.
-	 * (This is safe because we hold ShareUpdateExclusiveLock.)
+	 * (This is safe because we hold ShareUpdateExclusiveLock.)  We don't do
+	 * this for a global temporary table, since we only hold AccessShareLock
+	 * on it, and relhassubclass is not session-local, so another session's
+	 * transaction might be adding a child concurrently.
 	 */
 	if (list_length(tableOIDs) < 2)
 	{
-		/* CCI because we already updated the pg_class row in this command */
-		CommandCounterIncrement();
-		SetRelationHasSubclass(RelationGetRelid(onerel), false);
+		if (!RelationIsGlobalTemp(onerel))
+		{
+			/* CCI because we already updated the pg_class row in this command */
+			CommandCounterIncrement();
+			SetRelationHasSubclass(RelationGetRelid(onerel), false);
+		}
 		ereport(elevel,
 				(errmsg("skipping analyze of \"%s.%s\" inheritance tree --- this inheritance tree contains no child tables",
 						get_namespace_name(RelationGetNamespace(onerel)),
@@ -1603,6 +1653,19 @@ acquire_inherited_sample_rows(Relation onerel, int elevel,
 		if (RELATION_IS_OTHER_TEMP(childrel))
 		{
 			/* ... but release the lock on it */
+			Assert(childrel != onerel);
+			table_close(childrel, AccessShareLock);
+			continue;
+		}
+
+		/*
+		 * Ignore global temporary children of a parent that is not global
+		 * temporary.  Their contents are session-local, so they must not
+		 * contribute to the parent's shared statistics.
+		 */
+		if (RelationIsGlobalTemp(childrel) &&
+			!RelationIsGlobalTemp(onerel))
+		{
 			Assert(childrel != onerel);
 			table_close(childrel, AccessShareLock);
 			continue;
