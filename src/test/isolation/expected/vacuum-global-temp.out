@@ -1,0 +1,130 @@
+Parsed test spec with 3 sessions
+
+starting permutation: create vacdml1 vac1 vacdml2 vac2 vacdml1 vac1prep vac1 vac1cmp vacdml2 vac2prep vac2 vac2cmp vacdml1 vac1prep vac1 vac1cmp vacdml2 vac2prep vac2 vac2cmp drop
+step create: CREATE GLOBAL TEMP TABLE vactest (a int);
+step vacdml1: 
+  INSERT INTO vactest SELECT * FROM generate_series(1, 10);
+  DELETE FROM vactest WHERE a % 2 = 0;
+  INSERT INTO vactest SELECT a * 2 FROM vactest;
+
+step vac1: VACUUM (FREEZE);
+step vacdml2: 
+  INSERT INTO vactest SELECT * FROM generate_series(1, 10);
+  UPDATE vactest SET a = a * 2 WHERE a % 2 = 1;
+
+step vac2: VACUUM (FREEZE);
+step vacdml1: 
+  INSERT INTO vactest SELECT * FROM generate_series(1, 10);
+  DELETE FROM vactest WHERE a % 2 = 0;
+  INSERT INTO vactest SELECT a * 2 FROM vactest;
+
+step vac1prep: SELECT save_xids();
+save_xids
+---------
+         
+(1 row)
+
+step vac1: VACUUM (FREEZE);
+step vac1cmp: SELECT * FROM check_new_xids();
+local_xid|global_xid|db_xid |proc_xid
+---------+----------+-------+--------
+younger  |younger   |younger|younger 
+(1 row)
+
+step vacdml2: 
+  INSERT INTO vactest SELECT * FROM generate_series(1, 10);
+  UPDATE vactest SET a = a * 2 WHERE a % 2 = 1;
+
+step vac2prep: SELECT save_xids();
+save_xids
+---------
+         
+(1 row)
+
+step vac2: VACUUM (FREEZE);
+step vac2cmp: SELECT * FROM check_new_xids();
+local_xid|global_xid|db_xid |proc_xid
+---------+----------+-------+--------
+younger  |younger   |younger|younger 
+(1 row)
+
+step vacdml1: 
+  INSERT INTO vactest SELECT * FROM generate_series(1, 10);
+  DELETE FROM vactest WHERE a % 2 = 0;
+  INSERT INTO vactest SELECT a * 2 FROM vactest;
+
+step vac1prep: SELECT save_xids();
+save_xids
+---------
+         
+(1 row)
+
+step vac1: VACUUM (FREEZE);
+step vac1cmp: SELECT * FROM check_new_xids();
+local_xid|global_xid|db_xid |proc_xid
+---------+----------+-------+--------
+younger  |younger   |younger|younger 
+(1 row)
+
+step vacdml2: 
+  INSERT INTO vactest SELECT * FROM generate_series(1, 10);
+  UPDATE vactest SET a = a * 2 WHERE a % 2 = 1;
+
+step vac2prep: SELECT save_xids();
+save_xids
+---------
+         
+(1 row)
+
+step vac2: VACUUM (FREEZE);
+step vac2cmp: SELECT * FROM check_new_xids();
+local_xid|global_xid|db_xid |proc_xid
+---------+----------+-------+--------
+younger  |younger   |younger|younger 
+(1 row)
+
+step drop: DROP TABLE vactest;
+
+starting permutation: create vacdml1 mxsave2 mxlock2 mxlock3 mxc2 mxc3 vac2 mxcheck2 vac1 vac2 mxcheck2 drop
+step create: CREATE GLOBAL TEMP TABLE vactest (a int);
+step vacdml1: 
+  INSERT INTO vactest SELECT * FROM generate_series(1, 10);
+  DELETE FROM vactest WHERE a % 2 = 0;
+  INSERT INTO vactest SELECT a * 2 FROM vactest;
+
+step mxsave2: SELECT save_mxid();
+save_mxid
+---------
+         
+(1 row)
+
+step mxlock2: BEGIN; SELECT * FROM mxtest FOR SHARE;
+a
+-
+1
+(1 row)
+
+step mxlock3: BEGIN; SELECT * FROM mxtest FOR SHARE;
+a
+-
+1
+(1 row)
+
+step mxc2: COMMIT;
+step mxc3: COMMIT;
+step vac2: VACUUM (FREEZE);
+step mxcheck2: SELECT * FROM check_mxids();
+db_mxid|newest_rel_mxid
+-------+---------------
+same   |younger        
+(1 row)
+
+step vac1: VACUUM (FREEZE);
+step vac2: VACUUM (FREEZE);
+step mxcheck2: SELECT * FROM check_mxids();
+db_mxid|newest_rel_mxid
+-------+---------------
+younger|younger        
+(1 row)
+
+step drop: DROP TABLE vactest;

@@ -58,9 +58,11 @@ typedef struct RelationData
 	SMgrRelation rd_smgr;		/* cached file handle, or NULL */
 	int			rd_refcnt;		/* reference count */
 	ProcNumber	rd_backend;		/* owning backend's proc number, if temp rel */
-	bool		rd_islocaltemp; /* rel is a temp rel of this session */
+	bool		rd_islocaltemp; /* rel is a local temp rel of this session */
 	bool		rd_isnailed;	/* rel is nailed in cache */
 	bool		rd_isvalid;		/* relcache entry is valid */
+	bool		rd_gtrinit;		/* if a global temporary rel, has it been
+								 * initialized for use in this session? */
 	bool		rd_indexvalid;	/* is rd_indexlist valid? (also rd_pkindex and
 								 * rd_replidindex) */
 	bool		rd_statvalid;	/* is rd_statlist valid? */
@@ -674,13 +676,15 @@ RelationCloseSmgr(Relation relation)
  *		True if relation's pages are stored in local buffers.
  */
 #define RelationUsesLocalBuffers(relation) \
-	((relation)->rd_rel->relpersistence == RELPERSISTENCE_TEMP)
+	((relation)->rd_rel->relpersistence == RELPERSISTENCE_TEMP || \
+	 (relation)->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
 
 /*
  * RELATION_IS_LOCAL
- *		If a rel is either temp or newly created in the current transaction,
- *		it can be assumed to be accessible only to the current backend.
- *		This is typically used to decide that we can skip acquiring locks.
+ *		If a rel is either local temp or newly created in the current
+ *		transaction, it can be assumed to be accessible only to the current
+ *		backend.  This is typically used to decide that we can skip acquiring
+ *		locks.
  *
  * Beware of multiple eval of argument
  */
@@ -689,8 +693,22 @@ RelationCloseSmgr(Relation relation)
 	 (relation)->rd_createSubid != InvalidSubTransactionId)
 
 /*
+ * RelationDataIsSessionLocal
+ *		True if rel is either a local temporary relation of this session or a
+ *		global temporary relation.  This is similar to
+ *		RelationUsesLocalBuffers(), except that it excludes local temporary
+ *		relations that belong to other sessions.
+ *
+ * Beware of multiple eval of argument
+ */
+#define RelationDataIsSessionLocal(relation) \
+	((relation)->rd_islocaltemp || \
+	 (relation)->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+
+/*
  * RELATION_IS_OTHER_TEMP
- *		Test for a temporary relation that belongs to some other session.
+ *		Test for a local temporary relation that belongs to some other
+ *		session.
  *
  * Reading another session's temp-table data through never works right:
  * the owning session keeps the data in its private local buffer pool,
@@ -706,6 +724,13 @@ RelationCloseSmgr(Relation relation)
 #define RELATION_IS_OTHER_TEMP(relation) \
 	((relation)->rd_rel->relpersistence == RELPERSISTENCE_TEMP && \
 	 !(relation)->rd_islocaltemp)
+
+/*
+ * RelationIsGlobalTemp
+ *		True if the relation is a global temporary relation.
+ */
+#define RelationIsGlobalTemp(relation) \
+	((relation)->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
 
 
 /*
@@ -758,5 +783,7 @@ RelationCloseSmgr(Relation relation)
 /* routines in utils/cache/relcache.c */
 extern void RelationIncrementReferenceCount(Relation rel);
 extern void RelationDecrementReferenceCount(Relation rel);
+extern void RelationMarkInvalid(Oid relid);
+extern void RelationReloadGtrInfo(Oid relid);
 
 #endif							/* REL_H */

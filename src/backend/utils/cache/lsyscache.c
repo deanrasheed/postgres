@@ -18,6 +18,7 @@
 #include "access/hash.h"
 #include "access/htup_details.h"
 #include "bootstrap/bootstrap.h"
+#include "catalog/global_temp.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_amop.h"
@@ -2404,6 +2405,39 @@ get_rel_persistence(Oid relid)
 }
 
 /*
+ * get_rel_oncommit
+ *
+ *		Returns the reloncommit associated with a given relation, or '\0' if
+ *		the relation doesn't exist.
+ */
+char
+get_rel_oncommit(Oid relid)
+{
+	HeapTuple	tp;
+	char		result = '\0';
+
+	tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tp))
+	{
+		result = ((Form_pg_class) GETSTRUCT(tp))->reloncommit;
+		ReleaseSysCache(tp);
+	}
+
+	return result;
+}
+
+/*
+ * rel_is_global_temp
+ *
+ *		Returns true if the given relation is a global temporary relation.
+ */
+bool
+rel_is_global_temp(Oid relid)
+{
+	return get_rel_persistence(relid) == RELPERSISTENCE_GLOBAL_TEMP;
+}
+
+/*
  * get_rel_relam
  *
  *		Returns the relam associated with a given relation.
@@ -3906,10 +3940,38 @@ get_index_isreplident(Oid index_oid)
 /*
  * get_index_isvalid
  *
- *		Given the index OID, return pg_index.indisvalid.
+ *		Given the index OID, return pg_index.indisvalid.  For a global
+ *		temporary index, this is the value that applies in this session.
  */
 bool
 get_index_isvalid(Oid index_oid)
+{
+	bool		isvalid;
+	HeapTuple	tuple;
+	Form_pg_index rd_index;
+
+	tuple = GetEffectivePgIndexTuple(index_oid);
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for index %u", index_oid);
+
+	rd_index = (Form_pg_index) GETSTRUCT(tuple);
+	isvalid = rd_index->indisvalid;
+	heap_freetuple(tuple);
+
+	return isvalid;
+}
+
+/*
+ * get_index_catalog_isvalid
+ *
+ *		Given the index OID, return pg_index.indisvalid, as stored in the
+ *		catalog.  Unlike get_index_isvalid(), this ignores any session-local
+ *		value for a global temporary index.  For such an index, this is true
+ *		unless it is a partitioned index without a complete set of child
+ *		indexes, which is a property shared by all sessions.
+ */
+bool
+get_index_catalog_isvalid(Oid index_oid)
 {
 	bool		isvalid;
 	HeapTuple	tuple;

@@ -1242,6 +1242,7 @@ CheckSubscriptionTargetRel(Oid relid, char remoterelkind,
 						   const char *nspname, const char *relname)
 {
 	char		localrelkind = get_rel_relkind(relid);
+	char		localrelpersistence = get_rel_persistence(relid);
 
 	if (localrelkind != RELKIND_RELATION &&
 		localrelkind != RELKIND_PARTITIONED_TABLE &&
@@ -1251,6 +1252,13 @@ CheckSubscriptionTargetRel(Oid relid, char remoterelkind,
 				 errmsg("cannot use relation \"%s.%s\" as logical replication target",
 						nspname, relname),
 				 errdetail_relkind_not_supported(localrelkind)));
+
+	if (localrelpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("cannot use relation \"%s.%s\" as logical replication target",
+						nspname, relname),
+				 errdetail("This operation is not supported for global temporary relations.")));
 
 	/*
 	 * Some relations must never be written by an apply worker.  System

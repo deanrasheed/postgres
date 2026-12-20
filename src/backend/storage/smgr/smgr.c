@@ -64,6 +64,7 @@
 #include "postgres.h"
 
 #include "access/xlogutils.h"
+#include "catalog/global_temp.h"
 #include "lib/ilist.h"
 #include "miscadmin.h"
 #include "storage/aio.h"
@@ -620,6 +621,21 @@ void
 smgrextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 		   const void *buffer, bool skipFsync)
 {
+	/*
+	 * If this storage is for a global temporary relation, and it was empty,
+	 * mark it as non-empty.  We can't actually distinguish between a local
+	 * temporary relation and a global temporary relation here, so leave that
+	 * to SetGlobalTempRelationStorageNonEmpty().
+	 *
+	 * This is done before physically extending the file, so that if it fails
+	 * (e.g., out of shared memory for the usage table), there is no data in
+	 * the relation that other sessions don't know about.  If the extension
+	 * itself fails, the relation is merely counted as having data when it
+	 * doesn't, which is harmless.
+	 */
+	if (SmgrIsTemp(reln) && forknum == MAIN_FORKNUM && blocknum == 0)
+		SetGlobalTempRelationStorageNonEmpty(reln->smgr_rlocator.locator, true);
+
 	HOLD_INTERRUPTS();
 
 	smgrsw[reln->smgr_which].smgr_extend(reln, forknum, blocknum,
@@ -649,6 +665,21 @@ void
 smgrzeroextend(SMgrRelation reln, ForkNumber forknum, BlockNumber blocknum,
 			   int nblocks, bool skipFsync)
 {
+	/*
+	 * If this storage is for a global temporary relation, and it was empty,
+	 * mark it as non-empty.  We can't actually distinguish between a local
+	 * temporary relation and a global temporary relation here, so leave that
+	 * to SetGlobalTempRelationStorageNonEmpty().
+	 *
+	 * This is done before physically extending the file, so that if it fails
+	 * (e.g., out of shared memory for the usage table), there is no data in
+	 * the relation that other sessions don't know about.  If the extension
+	 * itself fails, the relation is merely counted as having data when it
+	 * doesn't, which is harmless.
+	 */
+	if (SmgrIsTemp(reln) && forknum == MAIN_FORKNUM && blocknum == 0)
+		SetGlobalTempRelationStorageNonEmpty(reln->smgr_rlocator.locator, true);
+
 	HOLD_INTERRUPTS();
 
 	smgrsw[reln->smgr_which].smgr_zeroextend(reln, forknum, blocknum,

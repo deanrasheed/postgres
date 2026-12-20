@@ -44,6 +44,7 @@
 #include "access/xlog.h"
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
+#include "catalog/global_temp.h"
 #include "catalog/heap.h"
 #include "catalog/index.h"
 #include "catalog/namespace.h"
@@ -617,6 +618,17 @@ cluster_rel(RepackCommand cmd, Relation OldHeap, Oid indexOid,
 					   RepackCommandAsString(cmd)));
 
 	/*
+	 * Rewriting global temporary tables is not supported yet.
+	 */
+	if (RelationIsGlobalTemp(OldHeap))
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+		/*- translator: first %s is name of a SQL command, eg. REPACK */
+				errmsg("cannot execute %s on global temporary table \"%s\"",
+					   RepackCommandAsString(cmd),
+					   RelationGetRelationName(OldHeap)));
+
+	/*
 	 * Also check for active uses of the relation in the current transaction,
 	 * including open scans and pending AFTER trigger events.
 	 */
@@ -887,8 +899,15 @@ mark_index_clustered(Relation rel, Oid indexOid, bool is_internal)
 		}
 		else if (thisIndexOid == indexOid)
 		{
+			GtrInfo    *gtr_info;
+
+			if (RelationIsGlobalTemp(rel))
+				gtr_info = GetGlobalTempRelationInfo(indexOid);
+			else
+				gtr_info = NULL;
+
 			/* this was checked earlier, but let's be real sure */
-			if (!indexForm->indisvalid)
+			if (!GetEffective_indisvalid(indexForm, gtr_info))
 				elog(ERROR, "cannot cluster on invalid index %u", indexOid);
 			indexForm->indisclustered = true;
 			CatalogTupleUpdate(pg_index, &indexTuple->t_self, indexTuple);
@@ -2306,6 +2325,10 @@ get_tables_to_repack(RepackCommand cmd, bool usingindex, MemoryContext permcxt)
 				!isTempOrTempToastNamespace(relnamespace))
 				continue;
 
+			/* Skip global temporary relations (not supported yet) */
+			if (relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+				continue;
+
 			/* noisily skip rels which the user can't process */
 			if (!repack_is_permitted_for_relation(cmd, index->indrelid,
 												  GetUserId(), false))
@@ -2341,6 +2364,10 @@ get_tables_to_repack(RepackCommand cmd, bool usingindex, MemoryContext permcxt)
 			/* Skip temp relations belonging to other sessions */
 			if (class->relpersistence == RELPERSISTENCE_TEMP &&
 				!isTempOrTempToastNamespace(class->relnamespace))
+				continue;
+
+			/* Skip global temporary relations (not supported yet) */
+			if (class->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
 				continue;
 
 			/* noisily skip rels which the user can't process */
