@@ -17,6 +17,7 @@ OBJS = \
 	catcache.o \
 	evtcache.o \
 	funccache.o \
+	gtrinfo.o \
 	inval.o \
 	lsyscache.o \
 	partcache.o \

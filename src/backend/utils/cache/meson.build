@@ -5,6 +5,7 @@ backend_sources += files(
   'catcache.c',
   'evtcache.c',
   'funccache.c',
+  'gtrinfo.c',
   'inval.c',
   'lsyscache.c',
   'partcache.c',
