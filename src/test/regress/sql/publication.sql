@@ -1008,6 +1008,11 @@ CREATE TEMPORARY TABLE testpub_temptbl(a int);
 CREATE PUBLICATION testpub_fortemptbl FOR TABLE testpub_temptbl;
 DROP TABLE testpub_temptbl;
 
+CREATE GLOBAL TEMPORARY TABLE testpub_gtemptbl(a int);
+-- fail - global temporary table
+CREATE PUBLICATION testpub_forgtemptbl FOR TABLE testpub_gtemptbl;
+DROP TABLE testpub_gtemptbl;
+
 CREATE UNLOGGED TABLE testpub_unloggedtbl(a int);
 -- fail - unlogged table
 CREATE PUBLICATION testpub_forunloggedtbl FOR TABLE testpub_unloggedtbl;

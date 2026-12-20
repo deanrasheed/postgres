@@ -18,6 +18,7 @@
 #include "access/hash.h"
 #include "access/htup_details.h"
 #include "bootstrap/bootstrap.h"
+#include "catalog/global_temp.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_am.h"
 #include "catalog/pg_amop.h"
@@ -2374,6 +2375,15 @@ get_rel_tablespace(Oid relid)
 		Oid			result;
 
 		result = reltup->reltablespace;
+
+		/* Global temporary relations may override reltablespace locally */
+		if (reltup->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		{
+			GtrInfo    *gtr_info = GetGlobalTempRelationInfo(relid);
+
+			if (gtr_info != NULL)
+				result = gtr_info->reltablespace;
+		}
 		ReleaseSysCache(tp);
 		return result;
 	}
@@ -2401,6 +2411,17 @@ get_rel_persistence(Oid relid)
 	ReleaseSysCache(tp);
 
 	return result;
+}
+
+/*
+ * rel_is_global_temp
+ *
+ *		Returns true if the given relation is a global temporary relation.
+ */
+bool
+rel_is_global_temp(Oid relid)
+{
+	return get_rel_persistence(relid) == RELPERSISTENCE_GLOBAL_TEMP;
 }
 
 /*
@@ -3906,10 +3927,36 @@ get_index_isreplident(Oid index_oid)
 /*
  * get_index_isvalid
  *
- *		Given the index OID, return pg_index.indisvalid.
+ *		Given the index OID, return pg_index.indisvalid.  For a global
+ *		temporary index, this is the value that applies in this session.
  */
 bool
 get_index_isvalid(Oid index_oid)
+{
+	bool		isvalid;
+	HeapTuple	tuple;
+	Form_pg_index rd_index;
+
+	tuple = GetEffectivePgIndexTuple(index_oid);
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for index %u", index_oid);
+
+	rd_index = (Form_pg_index) GETSTRUCT(tuple);
+	isvalid = rd_index->indisvalid;
+	heap_freetuple(tuple);
+
+	return isvalid;
+}
+
+/*
+ * get_index_catalog_isvalid
+ *
+ *		Given the index OID, return pg_index.indisvalid, as stored in the
+ *		catalog.  Unlike get_index_isvalid(), this ignores any session-local
+ *		value for a global temporary index.
+ */
+bool
+get_index_catalog_isvalid(Oid index_oid)
 {
 	bool		isvalid;
 	HeapTuple	tuple;

@@ -1,0 +1,384 @@
+Parsed test spec with 2 sessions
+
+starting permutation: ddl1
+step ddl1: SELECT * FROM run_ddl();
+cmd                                                                   |result                                     
+----------------------------------------------------------------------+-------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |ok                                         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |ok                                         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |ok                                         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |ok                                         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |ok                                         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |ok                                         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |ok                                         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |ok                                         
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |ok                                         
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |ok                                         
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|ok                                         
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot rewrite global temporary table "gtt"
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                         
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                         
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                         
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                         
+CREATE INDEX ON gtt (b)                                               |ok                                         
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                         
+DROP INDEX gtt_a_uidx                                                 |ok                                         
+DROP TABLE gtt_new_part                                               |ok                                         
+(22 rows)
+
+
+starting permutation: sel2 ddl1
+step sel2: SELECT * FROM gtt, gtt_parted, gtt_new_part;
+a|b|c|d|a|b|a|b
+-+-+-+-+-+-+-+-
+(0 rows)
+
+step ddl1: SELECT * FROM run_ddl();
+cmd                                                                   |result                                                                                                     
+----------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |ok                                                                                                         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |ok                                                                                                         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |ok                                                                                                         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |ok                                                                                                         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |ok                                                                                                         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |ok                                                                                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |ok                                                                                                         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |ok                                                                                                         
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |ok                                                                                                         
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |ok                                                                                                         
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|ok                                                                                                         
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot rewrite global temporary table "gtt"                                                                
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                                                                                         
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                                                                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                                                                                         
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                                                                                         
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                                                                                         
+CREATE INDEX ON gtt (b)                                               |ok                                                                                                         
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                                                                                         
+DROP INDEX gtt_a_uidx                                                 |ok                                                                                                         
+DROP TABLE gtt_new_part                                               |ok                                                                                                         
+(22 rows)
+
+
+starting permutation: ins2 ddl1
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step ddl1: SELECT * FROM run_ddl();
+cmd                                                                   |result                                                                                                              
+----------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |cannot add or alter constraints of global temporary table "gtt_part1" because it is being used in another session   
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|cannot add or alter constraints of global temporary table "gtt_new_part" because it is being used in another session
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                                                                                                  
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                                                                                                  
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                                                                                                  
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                                                                                                  
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                                                                                                  
+CREATE INDEX ON gtt (b)                                               |ok                                                                                                                  
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                                                                                                  
+DROP INDEX gtt_a_uidx                                                 |ok                                                                                                                  
+DROP TABLE gtt_new_part                                               |ok                                                                                                                  
+(22 rows)
+
+
+starting permutation: ins2def ddl1
+step ins2def: INSERT INTO gtt_parted VALUES (2, 2);
+step ddl1: SELECT * FROM run_ddl();
+cmd                                                                   |result                                                                                                              
+----------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |ok                                                                                                                  
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |ok                                                                                                                  
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |ok                                                                                                                  
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |ok                                                                                                                  
+ALTER TABLE gtt ADD UNIQUE (b)                                        |ok                                                                                                                  
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |ok                                                                                                                  
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |ok                                                                                                                  
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |ok                                                                                                                  
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |ok                                                                                                                  
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |ok                                                                                                                  
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |cannot add or alter constraints of global temporary table "gtt_part_def" because it is being used in another session
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|cannot add or alter constraints of global temporary table "gtt_part_def" because it is being used in another session
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot rewrite global temporary table "gtt"                                                                         
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                                                                                                  
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                                                                                                  
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                                                                                                  
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                                                                                                  
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                                                                                                  
+CREATE INDEX ON gtt (b)                                               |ok                                                                                                                  
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                                                                                                  
+DROP INDEX gtt_a_uidx                                                 |ok                                                                                                                  
+DROP TABLE gtt_new_part                                               |ok                                                                                                                  
+(22 rows)
+
+
+starting permutation: ins2 del2 ddl1
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step del2: DELETE FROM gtt; DELETE FROM gtt_parted; DELETE FROM gtt_new_part;
+step ddl1: SELECT * FROM run_ddl();
+cmd                                                                   |result                                                                                                              
+----------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |cannot add or alter constraints of global temporary table "gtt_part1" because it is being used in another session   
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|cannot add or alter constraints of global temporary table "gtt_new_part" because it is being used in another session
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                                                                                                  
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                                                                                                  
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                                                                                                  
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                                                                                                  
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                                                                                                  
+CREATE INDEX ON gtt (b)                                               |ok                                                                                                                  
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                                                                                                  
+DROP INDEX gtt_a_uidx                                                 |ok                                                                                                                  
+DROP TABLE gtt_new_part                                               |ok                                                                                                                  
+(22 rows)
+
+
+starting permutation: ins2 del2 vac2 ddl1
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step del2: DELETE FROM gtt; DELETE FROM gtt_parted; DELETE FROM gtt_new_part;
+step vac2: VACUUM gtt, gtt_parted, gtt_new_part;
+step ddl1: SELECT * FROM run_ddl();
+cmd                                                                   |result                                                                                                     
+----------------------------------------------------------------------+-----------------------------------------------------------------------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |ok                                                                                                         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |ok                                                                                                         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |ok                                                                                                         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |ok                                                                                                         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |ok                                                                                                         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |ok                                                                                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |ok                                                                                                         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |ok                                                                                                         
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |ok                                                                                                         
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |ok                                                                                                         
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|ok                                                                                                         
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot rewrite global temporary table "gtt"                                                                
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                                                                                         
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                                                                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                                                                                         
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                                                                                         
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                                                                                         
+CREATE INDEX ON gtt (b)                                               |ok                                                                                                         
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                                                                                         
+DROP INDEX gtt_a_uidx                                                 |ok                                                                                                         
+DROP TABLE gtt_new_part                                               |ok                                                                                                         
+(22 rows)
+
+
+starting permutation: ins2 disc2 ddl1
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step disc2: DISCARD GLOBAL TEMP;
+step ddl1: SELECT * FROM run_ddl();
+cmd                                                                   |result                                     
+----------------------------------------------------------------------+-------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |ok                                         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |ok                                         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |ok                                         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |ok                                         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |ok                                         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |ok                                         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |ok                                         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |ok                                         
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |ok                                         
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |ok                                         
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|ok                                         
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot rewrite global temporary table "gtt"
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                         
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                         
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                         
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                         
+CREATE INDEX ON gtt (b)                                               |ok                                         
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                         
+DROP INDEX gtt_a_uidx                                                 |ok                                         
+DROP TABLE gtt_new_part                                               |ok                                         
+(22 rows)
+
+
+starting permutation: b2 ins2 ddl1 c2
+step b2: BEGIN;
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step ddl1: SELECT * FROM run_ddl(); <waiting ...>
+step c2: COMMIT;
+step ddl1: <... completed>
+cmd                                                                   |result                                                                                                              
+----------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |cannot add or alter constraints of global temporary table "gtt_part1" because it is being used in another session   
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|cannot add or alter constraints of global temporary table "gtt_new_part" because it is being used in another session
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                                                                                                  
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                                                                                                  
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                                                                                                  
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                                                                                                  
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                                                                                                  
+CREATE INDEX ON gtt (b)                                               |ok                                                                                                                  
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                                                                                                  
+DROP INDEX gtt_a_uidx                                                 |ok                                                                                                                  
+DROP TABLE gtt_new_part                                               |ok                                                                                                                  
+(22 rows)
+
+
+starting permutation: b2 ins2 ddl1 r2
+step b2: BEGIN;
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step ddl1: SELECT * FROM run_ddl(); <waiting ...>
+step r2: ROLLBACK;
+step ddl1: <... completed>
+cmd                                                                   |result                                     
+----------------------------------------------------------------------+-------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |ok                                         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |ok                                         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |ok                                         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |ok                                         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |ok                                         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |ok                                         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |ok                                         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |ok                                         
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |ok                                         
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |ok                                         
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|ok                                         
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot rewrite global temporary table "gtt"
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                         
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                         
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                         
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                         
+CREATE INDEX ON gtt (b)                                               |ok                                         
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                         
+DROP INDEX gtt_a_uidx                                                 |ok                                         
+DROP TABLE gtt_new_part                                               |ok                                         
+(22 rows)
+
+
+starting permutation: ins2 b2 disc2 ddl1 c2
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step ddl1: SELECT * FROM run_ddl(); <waiting ...>
+step c2: COMMIT;
+step ddl1: <... completed>
+cmd                                                                   |result                                     
+----------------------------------------------------------------------+-------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |ok                                         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |ok                                         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |ok                                         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |ok                                         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |ok                                         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |ok                                         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |ok                                         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |ok                                         
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |ok                                         
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |ok                                         
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|ok                                         
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot rewrite global temporary table "gtt"
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                         
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                         
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                         
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                         
+CREATE INDEX ON gtt (b)                                               |ok                                         
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                         
+DROP INDEX gtt_a_uidx                                                 |ok                                         
+DROP TABLE gtt_new_part                                               |ok                                         
+(22 rows)
+
+
+starting permutation: ins2 b2 disc2 ddl1 r2
+step ins2: 
+  INSERT INTO gtt VALUES (1, 1, box '((0,0),(1,1))', 1);
+  INSERT INTO gtt_parted VALUES (1, 1);
+  INSERT INTO gtt_new_part VALUES (2, 2);
+
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step ddl1: SELECT * FROM run_ddl(); <waiting ...>
+step r2: ROLLBACK;
+step ddl1: <... completed>
+cmd                                                                   |result                                                                                                              
+----------------------------------------------------------------------+--------------------------------------------------------------------------------------------------------------------
+ALTER TABLE gtt ADD CHECK (a > 0)                                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt VALIDATE CONSTRAINT gtt_b_check                       |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ALTER COLUMN a SET NOT NULL                           |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD PRIMARY KEY (a)                                   |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE (b)                                        |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD UNIQUE USING INDEX gtt_a_uidx                     |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD EXCLUDE USING gist (c WITH &&)                    |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref                |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER DOMAIN gtt_dom ADD CHECK (VALUE > 0)                            |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER DOMAIN gtt_dom SET NOT NULL                                     |cannot validate domain constraint on global temporary table "gtt" because it is being used in another session       
+ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL                    |cannot add or alter constraints of global temporary table "gtt_part1" because it is being used in another session   
+ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)|cannot add or alter constraints of global temporary table "gtt_new_part" because it is being used in another session
+ALTER TABLE gtt ALTER COLUMN a TYPE bigint                            |cannot add or alter constraints of global temporary table "gtt" because it is being used in another session         
+ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID                           |ok                                                                                                                  
+ALTER TABLE gtt ADD NOT NULL b NOT VALID                              |ok                                                                                                                  
+ALTER TABLE gtt ADD FOREIGN KEY (a) REFERENCES gtt_ref NOT VALID      |ok                                                                                                                  
+ALTER TABLE gtt ADD COLUMN e int DEFAULT 0                            |ok                                                                                                                  
+ALTER TABLE gtt DROP COLUMN c                                         |ok                                                                                                                  
+CREATE INDEX ON gtt (b)                                               |ok                                                                                                                  
+CREATE UNIQUE INDEX ON gtt (b)                                        |ok                                                                                                                  
+DROP INDEX gtt_a_uidx                                                 |ok                                                                                                                  
+DROP TABLE gtt_new_part                                               |ok                                                                                                                  
+(22 rows)
+

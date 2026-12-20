@@ -39,6 +39,7 @@
 #include "access/xact.h"
 #include "catalog/binary_upgrade.h"
 #include "catalog/catalog.h"
+#include "catalog/global_temp.h"
 #include "catalog/heap.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_am.h"
@@ -3205,6 +3206,24 @@ AlterDomainValidateConstraint(List *names, const char *constrName)
 }
 
 /*
+ * Check that no other session has data in a global temporary table that uses
+ * a domain that we are about to validate.  We can only scan this session's
+ * data, so we cannot validate a constraint against data in other sessions.
+ * The caller holds ShareLock on the table, which prevents other sessions from
+ * adding data concurrently.
+ */
+static void
+checkDomainGlobalTempRel(Relation rel)
+{
+	if (RelationIsGlobalTemp(rel) &&
+		OtherSessionHasGlobalTempData(RelationGetRelid(rel)))
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("cannot validate domain constraint on global temporary table \"%s\" because it is being used in another session",
+					   RelationGetRelationName(rel)));
+}
+
+/*
  * Verify that all columns currently using the domain are not null.
  */
 static void
@@ -3226,6 +3245,8 @@ validateDomainNotNullConstraint(Oid domainoid)
 		TupleTableSlot *slot;
 		TableScanDesc scan;
 		Snapshot	snapshot;
+
+		checkDomainGlobalTempRel(testrel);
 
 		/* Scan all tuples in this relation */
 		snapshot = RegisterSnapshot(GetLatestSnapshot());
@@ -3303,6 +3324,8 @@ validateDomainCheckConstraint(Oid domainoid, const char *ccbin)
 		TupleTableSlot *slot;
 		TableScanDesc scan;
 		Snapshot	snapshot;
+
+		checkDomainGlobalTempRel(testrel);
 
 		/* Scan all tuples in this relation */
 		snapshot = RegisterSnapshot(GetLatestSnapshot());

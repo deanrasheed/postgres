@@ -1,0 +1,131 @@
+
+# Copyright (c) 2026, PostgreSQL Global Development Group
+
+# Tests for global temporary tables that need control over sessions and the
+# server: cleanup of a session's storage and shared state when the session
+# exits normally, is terminated, or crashes, and autovacuum's handling of
+# global temporary tables.
+
+use strict;
+use warnings FATAL => 'all';
+use PostgreSQL::Test::Cluster;
+use PostgreSQL::Test::Utils;
+use Test::More;
+
+my $node = PostgreSQL::Test::Cluster->new('global_temp');
+$node->init;
+$node->append_conf(
+	'postgresql.conf', qq(
+autovacuum_naptime = 1s
+log_autovacuum_min_duration = 0
+restart_after_crash = on
+));
+$node->start;
+
+$node->safe_psql(
+	'postgres', q(
+CREATE GLOBAL TEMP TABLE gtt (a int PRIMARY KEY, b text);
+CREATE TABLE perm (a int);
+));
+
+# Start a session that puts data in the global temporary table, and return
+# it, together with its backend PID and the paths of its table and index
+# files.
+sub start_session_with_data
+{
+	my $session = $node->background_psql('postgres');
+	$session->query_safe(
+		q(INSERT INTO gtt SELECT x, repeat('x', 1000) FROM generate_series(1, 1000) x;));
+	my $pid = $session->query_safe('SELECT pg_backend_pid();');
+	my $files = $session->query_safe(
+		q(SELECT pg_relation_filepath('gtt') || ' ' || pg_relation_filepath('gtt_pkey');));
+	my @paths = map { $node->data_dir . '/' . $_ } split(' ', $files);
+	return ($session, $pid, @paths);
+}
+
+# Check whether another session can add a constraint, which is only allowed
+# if no other session has data in the table.
+sub can_add_constraint
+{
+	my ($ret, $stdout, $stderr) = $node->psql('postgres',
+		q(BEGIN; ALTER TABLE gtt ADD CHECK (a > 0); ROLLBACK;));
+	return $stderr !~ /being used in another session/;
+}
+
+# Wait for the server to have no other client backends (a terminated or
+# exited backend's cleanup happens before its PGPROC is released).
+sub wait_for_no_other_backends
+{
+	$node->poll_query_until('postgres',
+		q(SELECT count(*) = 0 FROM pg_stat_activity
+		   WHERE backend_type = 'client backend' AND pid <> pg_backend_pid();)
+	) or die "timed out waiting for other backends to exit";
+}
+
+# Normal session exit
+my ($session, $pid, @paths) = start_session_with_data();
+ok(-f $paths[0] && -f $paths[1], 'session has table and index files');
+ok(!can_add_constraint(), 'constraint blocked while session has data');
+is( $node->safe_psql(
+		'postgres',
+		qq(SELECT global_temp_frozenxid IS NOT NULL
+		     FROM pg_stat_activity WHERE pid = $pid;)),
+	't',
+	'session advertises global_temp_frozenxid');
+$session->quit;
+wait_for_no_other_backends();
+ok(!-e $paths[0] && !-e $paths[1], 'files removed at session exit');
+ok(can_add_constraint(), 'constraint allowed after session exit');
+
+# Session terminated by pg_terminate_backend()
+($session, $pid, @paths) = start_session_with_data();
+ok(!can_add_constraint(), 'constraint blocked while session has data');
+$node->safe_psql('postgres', "SELECT pg_terminate_backend($pid);");
+$session->quit;
+wait_for_no_other_backends();
+ok(!-e $paths[0] && !-e $paths[1], 'files removed at session termination');
+ok(can_add_constraint(), 'constraint allowed after session termination');
+
+# Session crash, which makes the postmaster reinitialize shared memory and
+# remove temporary files.
+($session, $pid, @paths) = start_session_with_data();
+ok(!can_add_constraint(), 'constraint blocked while session has data');
+my $log_offset = -s $node->logfile;
+kill 'KILL', $pid;
+$session->quit;
+$node->wait_for_log(qr/all server processes terminated; reinitializing/,
+	$log_offset);
+$node->poll_query_until('postgres', 'SELECT true')
+  or die "timed out waiting for crash recovery";
+ok(!-e $paths[0] && !-e $paths[1], 'files removed after crash');
+ok(can_add_constraint(), 'constraint allowed after crash');
+is( $node->safe_psql(
+		'postgres', q(INSERT INTO gtt VALUES (1, 'x'); SELECT count(*) FROM gtt;)),
+	'1',
+	'table usable after crash');
+
+# Autovacuum skips global temporary tables: a session leaves lots of dead
+# tuples in its copy of the table, while autovacuum processes a permanent
+# table with dead tuples.
+($session, $pid, @paths) = start_session_with_data();
+$session->query_safe(q(DELETE FROM gtt;));
+$node->safe_psql(
+	'postgres', q(
+INSERT INTO perm SELECT generate_series(1, 1000);
+DELETE FROM perm;
+));
+$node->poll_query_until('postgres',
+	q(SELECT autovacuum_count > 0 FROM pg_stat_user_tables WHERE relname = 'perm';)
+) or die "timed out waiting for autovacuum";
+is( $node->safe_psql(
+		'postgres',
+		q(SELECT autovacuum_count, autoanalyze_count
+		    FROM pg_stat_all_tables WHERE relname = 'gtt';)),
+	'0|0',
+	'autovacuum skipped global temporary table');
+is($session->query_safe(q(SELECT count(*) FROM gtt;)),
+	'0', 'session can still use its table');
+$session->quit;
+
+$node->stop;
+done_testing();
