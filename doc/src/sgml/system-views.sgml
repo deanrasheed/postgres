@@ -87,8 +87,23 @@
      </row>
 
      <row>
+      <entry><link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link></entry>
+      <entry>relation information in effect in the current session</entry>
+     </row>
+
+     <row>
+      <entry><link linkend="view-pg-effective-index"><structname>pg_effective_index</structname></link></entry>
+      <entry>additional index information in effect in the current session</entry>
+     </row>
+
+     <row>
       <entry><link linkend="view-pg-file-settings"><structname>pg_file_settings</structname></link></entry>
       <entry>summary of configuration file contents</entry>
+     </row>
+
+     <row>
+      <entry><link linkend="view-pg-global-temp-tables"><structname>pg_global_temp_tables</structname></link></entry>
+      <entry>global temporary tables</entry>
      </row>
 
      <row>
@@ -1193,6 +1208,159 @@ AND c1.path[c2.level] = c2.path[c2.level];
   </para>
  </sect1>
 
+ <sect1 id="view-pg-effective-class">
+  <title><structname>pg_effective_class</structname></title>
+
+  <indexterm zone="view-pg-effective-class">
+   <primary>pg_effective_class</primary>
+  </indexterm>
+
+  <para>
+   The view <structname>pg_effective_class</structname> combines the
+   information stored in
+   <link linkend="catalog-pg-class"><structname>pg_class</structname></link>
+   with session-specific information about any global temporary relations
+   being used in the current session, by overlaying the values returned by
+   <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>
+   onto the contents of <structname>pg_class</structname> for each in-use
+   global temporary relation.
+  </para>
+
+  <para>
+   What this means is that <structname>pg_effective_class</structname> has the
+   same rows and columns as <structname>pg_class</structname>, except that the
+   values in certain columns may differ from the values in
+   <structname>pg_class</structname> for global temporary relations used in
+   the current session.  Specifically, the values in any of the columns
+   corresponding to the fields returned by <function>pg_global_temp_relation_info()</function>
+   may contain the following session-specific overrides:
+  </para>
+  <variablelist>
+   <varlistentry>
+    <term><structfield>relfilenode</structfield></term>
+    <listitem>
+     <para>
+      Determines the location of the on-disk file for the relation.
+      Initially, this will equal
+      <structname>pg_class</structname>.<structfield>relfilenode</structfield>,
+      but for a global temporary relation, operations that assign new storage
+      to the relation, such as
+      <link linkend="sql-reindex"><command>REINDEX</command></link> and
+      <link linkend="sql-discard"><command>DISCARD GLOBAL TEMP</command></link>,
+      will cause the value to change in the current session, without changing
+      the value in <structname>pg_class</structname>.
+     </para>
+    </listitem>
+   </varlistentry>
+   <varlistentry>
+    <term><structfield>reltablespace</structfield></term>
+    <listitem>
+     <para>
+      The tablespace in which the relation is stored in the current session.
+      This is set from
+      <structname>pg_class</structname>.<structfield>reltablespace</structfield>
+      when the relation is first used in the session.
+     </para>
+    </listitem>
+   </varlistentry>
+   <varlistentry>
+    <term><structfield>relpages</structfield></term>
+    <term><structfield>reltuples</structfield></term>
+    <term><structfield>relallvisible</structfield></term>
+    <term><structfield>relallfrozen</structfield></term>
+    <listitem>
+     <para>
+      Relation-level statistics about the contents of the table.  Initially,
+      these will equal the corresponding values from
+      <structname>pg_class</structname>, but for a global temporary relation,
+      <link linkend="sql-analyze"><command>ANALYZE</command></link> and
+      <link linkend="sql-vacuum"><command>VACUUM</command></link> will update
+      the values in these columns in the current session, based on the
+      contents of the table in that session, without changing the values in
+      <structname>pg_class</structname>.
+     </para>
+    </listitem>
+   </varlistentry>
+   <varlistentry>
+    <term><structfield>relfrozenxid</structfield></term>
+    <term><structfield>relminmxid</structfield></term>
+    <listitem>
+     <para>
+      Information about transaction IDs and multixact IDs in the table.  For
+      a global temporary table used in the current session, these are zero
+      (invalid) while the table's storage in the session is empty, and are
+      set when the table first acquires data in the session, without changing
+      the values in <structname>pg_class</structname>.  Similarly, running
+      <link linkend="sql-vacuum"><command>VACUUM</command></link> on a global
+      temporary table only changes these values in the session that runs
+      <command>VACUUM</command>.
+     </para>
+    </listitem>
+   </varlistentry>
+  </variablelist>
+
+  <para>
+   The values in all other columns will be the same as those in
+   <link linkend="catalog-pg-class"><structname>pg_class</structname></link>.
+  </para>
+ </sect1>
+
+ <sect1 id="view-pg-effective-index">
+  <title><structname>pg_effective_index</structname></title>
+
+  <indexterm zone="view-pg-effective-index">
+   <primary>pg_effective_index</primary>
+  </indexterm>
+
+  <para>
+   The view <structname>pg_effective_index</structname> combines the
+   information stored in
+   <link linkend="catalog-pg-index"><structname>pg_index</structname></link>
+   with session-specific information about indexes on global temporary
+   relations, by overlaying the values returned by
+   <link linkend="pg-global-temp-index-info"><function>pg_global_temp_index_info()</function></link>
+   onto the contents of <structname>pg_index</structname> for each index on
+   a global temporary relation.
+  </para>
+
+  <para>
+   What this means is that <structname>pg_effective_index</structname> has the
+   same rows and columns as <structname>pg_index</structname>, except that the
+   values in certain columns may differ from the values in
+   <structname>pg_index</structname> for indexes on global temporary
+   relations.  Specifically, the values in any of the columns corresponding to the fields returned by
+   <function>pg_global_temp_index_info()</function> may contain the following
+   session-specific overrides:
+  </para>
+  <variablelist>
+   <varlistentry>
+    <term><structfield>indisvalid</structfield></term>
+    <term><structfield>indisready</structfield></term>
+    <listitem>
+     <para>
+      Whether or not the index is valid for queries and ready for inserts.
+      By default, these will equal the corresponding values from
+      <structname>pg_index</structname> (which are always true for an index
+      on a global temporary table, except for a partitioned index that does
+      not yet have a complete set of partition indexes).  However, for an index
+      on a global temporary table created in one session while other sessions
+      have data in the table, these will be false in those other sessions,
+      because the new index will not be usable in those other sessions unless
+      they run <link linkend="sql-reindex"><command>REINDEX</command></link>,
+      or <link linkend="sql-discard"><command>DISCARD GLOBAL TEMP</command></link>
+      and repopulate the table.  A partitioned index is invalid in a session
+      if any of its partition indexes is invalid in that session.
+     </para>
+    </listitem>
+   </varlistentry>
+  </variablelist>
+
+  <para>
+   The values in all other columns will be the same as those in
+   <link linkend="catalog-pg-index"><structname>pg_index</structname></link>.
+  </para>
+ </sect1>
+
  <sect1 id="view-pg-file-settings">
   <title><structname>pg_file_settings</structname></title>
 
@@ -1327,6 +1495,108 @@ AND c1.path[c2.level] = c2.path[c2.level];
   </para>
 
 </sect1>
+
+ <sect1 id="view-pg-global-temp-tables">
+  <title><structname>pg_global_temp_tables</structname></title>
+
+  <indexterm zone="view-pg-global-temp-tables">
+   <primary>pg_global_temp_tables</primary>
+  </indexterm>
+
+  <para>
+   The view <structname>pg_global_temp_tables</structname> provides access to
+   useful information about each global temporary table in the database.
+   Additional information may be found in the <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link> view.
+  </para>
+
+  <table>
+   <title><structname>pg_global_temp_tables</structname> Columns</title>
+   <tgroup cols="1">
+    <thead>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       Column Type
+      </para>
+      <para>
+       Description
+      </para></entry>
+     </row>
+    </thead>
+
+    <tbody>
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>schemaname</structfield> <type>name</type>
+       (references <link linkend="catalog-pg-namespace"><structname>pg_namespace</structname></link>.<structfield>nspname</structfield>)
+      </para>
+      <para>
+       Name of schema containing table
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>tablename</structfield> <type>name</type>
+       (references <link linkend="catalog-pg-class"><structname>pg_class</structname></link>.<structfield>relname</structfield>)
+      </para>
+      <para>
+       Name of table
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>tableoid</structfield> <type>oid</type>
+       (references <link linkend="catalog-pg-class"><structname>pg_class</structname></link>.<structfield>oid</structfield>)
+      </para>
+      <para>
+       OID of table
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>tableowner</structfield> <type>name</type>
+       (references <link linkend="catalog-pg-authid"><structname>pg_authid</structname></link>.<structfield>rolname</structfield>)
+      </para>
+      <para>
+       Name of table's owner
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>tablespace</structfield> <type>name</type>
+       (references <link linkend="catalog-pg-tablespace"><structname>pg_tablespace</structname></link>.<structfield>spcname</structfield>)
+      </para>
+      <para>
+       Name of tablespace containing table (null if default for database)
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>initialized</structfield> <type>bool</type>
+      </para>
+      <para>
+       True if the table has been initialized in the current session
+       (session-local storage created for the table; initially empty)
+      </para></entry>
+     </row>
+
+     <row>
+      <entry role="catalog_table_entry"><para role="column_definition">
+       <structfield>has_data</structfield> <type>bool</type>
+       (references <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>.<structfield>has_data</structfield>)
+      </para>
+      <para>
+       True if the table has non-empty storage in the current session
+      </para></entry>
+     </row>
+    </tbody>
+   </tgroup>
+  </table>
+ </sect1>
 
  <sect1 id="view-pg-group">
   <title><structname>pg_group</structname></title>

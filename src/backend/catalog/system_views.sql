@@ -75,6 +75,99 @@ CREATE VIEW pg_user AS
         useconfig
     FROM pg_shadow;
 
+CREATE VIEW pg_effective_class AS
+    SELECT
+        c.oid,
+        c.relname,
+        c.relnamespace,
+        c.reltype,
+        c.reloftype,
+        c.relowner,
+        c.relam,
+        COALESCE(g.relfilenode, c.relfilenode) AS relfilenode,
+        COALESCE(g.reltablespace, c.reltablespace) AS reltablespace,
+        COALESCE(g.relpages, c.relpages) AS relpages,
+        COALESCE(g.reltuples, c.reltuples) AS reltuples,
+        COALESCE(g.relallvisible, c.relallvisible) AS relallvisible,
+        COALESCE(g.relallfrozen, c.relallfrozen) AS relallfrozen,
+        c.reltoastrelid,
+        c.relhasindex,
+        c.relisshared,
+        c.relpersistence,
+        c.relkind,
+        c.reloncommit,
+        c.relnatts,
+        c.relchecks,
+        c.relhasrules,
+        c.relhastriggers,
+        c.relhassubclass,
+        c.relrowsecurity,
+        c.relforcerowsecurity,
+        c.relispopulated,
+        c.relreplident,
+        c.relispartition,
+        c.relrewrite,
+        COALESCE(g.relfrozenxid, c.relfrozenxid) AS relfrozenxid,
+        COALESCE(g.relminmxid, c.relminmxid) AS relminmxid,
+        c.relacl,
+        c.reloptions,
+        c.relpartbound
+    FROM pg_class c
+    LEFT JOIN LATERAL
+              ( SELECT *
+                FROM pg_global_temp_relation_info(CASE c.relpersistence
+                                                      WHEN 'g' THEN c.oid
+                                                  END)
+              ) g ON true;
+
+CREATE VIEW pg_effective_index AS
+    SELECT
+        i.indexrelid,
+        i.indrelid,
+        i.indnatts,
+        i.indnkeyatts,
+        i.indisunique,
+        i.indnullsnotdistinct,
+        i.indisprimary,
+        i.indisexclusion,
+        i.indimmediate,
+        i.indisclustered,
+        COALESCE(g.indisvalid, i.indisvalid) AS indisvalid,
+        i.indcheckxmin,
+        COALESCE(g.indisready, i.indisready) AS indisready,
+        i.indislive,
+        i.indisreplident,
+        i.indkey,
+        i.indcollation,
+        i.indclass,
+        i.indoption,
+        i.indexprs,
+        i.indpred
+    FROM pg_index i
+    JOIN pg_class c ON c.oid = i.indexrelid
+    LEFT JOIN LATERAL
+              ( SELECT *
+                FROM pg_global_temp_index_info(CASE c.relpersistence
+                                                   WHEN 'g' THEN c.oid
+                                               END)
+              ) g ON true;
+
+CREATE VIEW pg_global_temp_tables AS
+    SELECT
+        n.nspname AS schemaname,
+        c.relname AS tablename,
+        c.oid AS tableoid,
+        pg_get_userbyid(c.relowner) AS tableowner,
+        t.spcname AS tablespace,
+        (g IS NOT NULL) AS initialized,
+        COALESCE(g.has_data, false) AS has_data
+    FROM pg_class c
+         LEFT JOIN pg_namespace n ON (n.oid = c.relnamespace)
+         LEFT JOIN LATERAL pg_global_temp_relation_info(c.oid) g ON true
+         LEFT JOIN pg_tablespace t
+                ON (t.oid = COALESCE(g.reltablespace, c.reltablespace))
+    WHERE c.relkind IN ('r', 'p') AND c.relpersistence = 'g';
+
 CREATE VIEW pg_policies AS
     SELECT
         N.nspname AS schemaname,

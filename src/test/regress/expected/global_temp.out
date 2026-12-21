@@ -3586,6 +3586,211 @@ DROP VIEW gtt_list;
 DROP FUNCTION gtt_fill();
 DROP TABLE gtt1, gtt2;
 --
+-- System views
+--
+-- pg_global_temp_tables lists global temporary tables, including partitioned
+-- tables and partitions (but not indexes or TOAST tables), with their
+-- session-local state
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+CREATE GLOBAL TEMP TABLE gtt2 (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt2_p1 PARTITION OF gtt2 FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt3 (a int) TABLESPACE regress_global_temp_tblspc;
+CREATE TABLE perm1 (a int PRIMARY KEY);
+CREATE VIEW gtt_tables AS
+  SELECT tablename, tableowner, tablespace, initialized, has_data
+    FROM pg_global_temp_tables
+   WHERE schemaname = 'global_temp_tests';
+-- Initialized in the creating session
+SELECT * FROM gtt_tables ORDER BY 1;
+ tablename |        tableowner        |         tablespace         | initialized | has_data 
+-----------+--------------------------+----------------------------+-------------+----------
+ gtt1      | regress_global_temp_user |                            | t           | f
+ gtt2      | regress_global_temp_user |                            | t           | f
+ gtt2_p1   | regress_global_temp_user |                            | t           | f
+ gtt3      | regress_global_temp_user | regress_global_temp_tblspc | t           | f
+(4 rows)
+
+-- Not initialized in a new session, until used
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt_tables ORDER BY 1;
+ tablename |        tableowner        |         tablespace         | initialized | has_data 
+-----------+--------------------------+----------------------------+-------------+----------
+ gtt1      | regress_global_temp_user |                            | f           | f
+ gtt2      | regress_global_temp_user |                            | f           | f
+ gtt2_p1   | regress_global_temp_user |                            | f           | f
+ gtt3      | regress_global_temp_user | regress_global_temp_tblspc | f           | f
+(4 rows)
+
+INSERT INTO gtt1 VALUES (1, 'Row 1');
+SELECT * FROM gtt2;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_tables ORDER BY 1;
+ tablename |        tableowner        |         tablespace         | initialized | has_data 
+-----------+--------------------------+----------------------------+-------------+----------
+ gtt1      | regress_global_temp_user |                            | t           | t
+ gtt2      | regress_global_temp_user |                            | t           | f
+ gtt2_p1   | regress_global_temp_user |                            | t           | f
+ gtt3      | regress_global_temp_user | regress_global_temp_tblspc | f           | f
+(4 rows)
+
+INSERT INTO gtt2 VALUES (1);
+SELECT * FROM gtt_tables ORDER BY 1;
+ tablename |        tableowner        |         tablespace         | initialized | has_data 
+-----------+--------------------------+----------------------------+-------------+----------
+ gtt1      | regress_global_temp_user |                            | t           | t
+ gtt2      | regress_global_temp_user |                            | t           | f
+ gtt2_p1   | regress_global_temp_user |                            | t           | t
+ gtt3      | regress_global_temp_user | regress_global_temp_tblspc | f           | f
+(4 rows)
+
+-- DISCARD makes them uninitialized again, on commit
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_tables ORDER BY 1;
+ tablename |        tableowner        |         tablespace         | initialized | has_data 
+-----------+--------------------------+----------------------------+-------------+----------
+ gtt1      | regress_global_temp_user |                            | t           | f
+ gtt2      | regress_global_temp_user |                            | t           | f
+ gtt2_p1   | regress_global_temp_user |                            | t           | f
+ gtt3      | regress_global_temp_user | regress_global_temp_tblspc | f           | f
+(4 rows)
+
+COMMIT;
+SELECT * FROM gtt_tables ORDER BY 1;
+ tablename |        tableowner        |         tablespace         | initialized | has_data 
+-----------+--------------------------+----------------------------+-------------+----------
+ gtt1      | regress_global_temp_user |                            | f           | f
+ gtt2      | regress_global_temp_user |                            | f           | f
+ gtt2_p1   | regress_global_temp_user |                            | f           | f
+ gtt3      | regress_global_temp_user | regress_global_temp_tblspc | f           | f
+(4 rows)
+
+-- pg_effective_class has the same rows as pg_class, and differs only in the
+-- session-local columns of global temporary relations used in this session
+CREATE VIEW gtt_class_diffs AS
+  SELECT c.relname,
+         nullif(e.relfilenode <> c.relfilenode, false) AS relfilenode,
+         nullif(e.reltablespace <> c.reltablespace, false) AS reltablespace,
+         nullif(e.relpages <> c.relpages, false) AS relpages,
+         nullif(e.reltuples <> c.reltuples, false) AS reltuples,
+         nullif(e.relallvisible <> c.relallvisible, false) AS relallvisible,
+         nullif(e.relfrozenxid <> c.relfrozenxid, false) AS relfrozenxid,
+         nullif(e.relminmxid <> c.relminmxid, false) AS relminmxid
+    FROM pg_class c JOIN pg_effective_class e ON e.oid = c.oid
+   WHERE c.relnamespace = 'global_temp_tests'::regnamespace
+     AND (e.relfilenode, e.reltablespace, e.relpages, e.reltuples,
+          e.relallvisible, e.relallfrozen, e.relfrozenxid, e.relminmxid)
+         IS DISTINCT FROM
+         (c.relfilenode, c.reltablespace, c.relpages, c.reltuples,
+          c.relallvisible, c.relallfrozen, c.relfrozenxid, c.relminmxid);
+SELECT (SELECT count(*) FROM pg_class) =
+       (SELECT count(*) FROM pg_effective_class) AS same_count;
+ same_count 
+------------
+ t
+(1 row)
+
+-- Uninitialized global temporary tables have their pg_class values
+SELECT * FROM gtt_class_diffs ORDER BY 1;
+ relname | relfilenode | reltablespace | relpages | reltuples | relallvisible | relfrozenxid | relminmxid 
+---------+-------------+---------------+----------+-----------+---------------+--------------+------------
+(0 rows)
+
+-- Initialized and empty: no XIDs yet
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+SELECT * FROM gtt_class_diffs ORDER BY 1;
+ relname | relfilenode | reltablespace | relpages | reltuples | relallvisible | relfrozenxid | relminmxid 
+---------+-------------+---------------+----------+-----------+---------------+--------------+------------
+(0 rows)
+
+-- With data, analyzed, and with a rebuilt index
+INSERT INTO gtt1 SELECT x, 'Row ' || x FROM generate_series(1, 100) x;
+ANALYZE gtt1;
+REINDEX TABLE gtt1;
+SELECT * FROM gtt_class_diffs ORDER BY 1;
+  relname  | relfilenode | reltablespace | relpages | reltuples | relallvisible | relfrozenxid | relminmxid 
+-----------+-------------+---------------+----------+-----------+---------------+--------------+------------
+ gtt1      |             |               | t        | t         |               | t            | t
+ gtt1_pkey | t           |               | t        | t         |               |              | 
+(2 rows)
+
+SELECT relpages > 0 AS relpages, reltuples
+  FROM pg_effective_class WHERE oid = 'gtt1'::regclass;
+ relpages | reltuples 
+----------+-----------
+ t        |       100
+(1 row)
+
+-- Other relations' rows are unchanged, in every column (only check this
+-- schema's relations, since other tests running concurrently may update
+-- other rows in place, between reading pg_class and pg_effective_class)
+SELECT count(*) AS checked, count(*) FILTER (WHERE c::text <> e::text) AS diffs
+  FROM pg_class c JOIN pg_effective_class e ON e.oid = c.oid
+ WHERE c.relpersistence <> 'g'
+   AND c.relnamespace = 'global_temp_tests'::regnamespace;
+ checked | diffs 
+---------+-------
+       4 |     0
+(1 row)
+
+-- pg_effective_index has the same rows as pg_index, and differs only in the
+-- session-local columns of global temporary indexes
+CREATE INDEX gtt2_a_idx ON ONLY gtt2 (a);
+CREATE INDEX gtt2_p1_a_idx ON gtt2_p1 (a);
+SELECT (SELECT count(*) FROM pg_index) =
+       (SELECT count(*) FROM pg_effective_index) AS same_count;
+ same_count 
+------------
+ t
+(1 row)
+
+SELECT e.indexrelid::regclass, i.indisvalid AS global_valid,
+       e.indisvalid AS local_valid, e.indisready AS local_ready
+  FROM pg_index i JOIN pg_effective_index e ON e.indexrelid = i.indexrelid
+ WHERE i.indrelid::regclass::text ~ '^gtt'
+ ORDER BY 1;
+  indexrelid   | global_valid | local_valid | local_ready 
+---------------+--------------+-------------+-------------
+ gtt1_pkey     | t            | t           | t
+ gtt2_a_idx    | f            | f           | t
+ gtt2_p1_a_idx | t            | t           | t
+(3 rows)
+
+ALTER INDEX gtt2_a_idx ATTACH PARTITION gtt2_p1_a_idx;
+SELECT e.indexrelid::regclass, i.indisvalid AS global_valid,
+       e.indisvalid AS local_valid, e.indisready AS local_ready
+  FROM pg_index i JOIN pg_effective_index e ON e.indexrelid = i.indexrelid
+ WHERE i.indrelid::regclass::text ~ '^gtt'
+ ORDER BY 1;
+  indexrelid   | global_valid | local_valid | local_ready 
+---------------+--------------+-------------+-------------
+ gtt1_pkey     | t            | t           | t
+ gtt2_a_idx    | t            | t           | t
+ gtt2_p1_a_idx | t            | t           | t
+(3 rows)
+
+SELECT count(*) AS checked, count(*) FILTER (WHERE i::text <> e::text) AS diffs
+  FROM pg_index i JOIN pg_effective_index e ON e.indexrelid = i.indexrelid
+       JOIN pg_class c ON c.oid = i.indexrelid
+ WHERE c.relpersistence <> 'g'
+   AND c.relnamespace = 'global_temp_tests'::regnamespace;
+ checked | diffs 
+---------+-------
+       1 |     0
+(1 row)
+
+DROP VIEW gtt_tables, gtt_class_diffs;
+DROP TABLE gtt1, gtt2, gtt3, perm1;
+--
 -- Clean up
 --
 RESET ROLE;
