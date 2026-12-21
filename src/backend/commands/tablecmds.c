@@ -693,6 +693,8 @@ static void ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId, Oid owne
 static void RebuildConstraintComment(AlteredTableInfo *tab, AlterTablePass pass,
 									 Oid objid, Relation rel, List *domname,
 									 const char *conname);
+static void SetGlobalTempTableSpaceAfterRewrite(Oid tableOid,
+												Oid newTableSpace);
 static void TryReuseIndex(Oid oldId, IndexStmt *stmt);
 static void TryReuseForeignKey(Oid oldId, Constraint *con);
 static ObjectAddress ATExecAlterColumnGenericOptions(Relation rel, const char *colName,
@@ -4103,6 +4105,59 @@ SetRelationTableSpace(Relation rel,
 }
 
 /*
+ * SetGlobalTempTableSpaceAfterRewrite
+ *		Set the tablespace in pg_class of a global temporary table that has
+ *		just been rewritten into a new tablespace, and of its TOAST table and
+ *		TOAST index.
+ *
+ * Rewriting a global temporary table only changes this session's storage,
+ * so it only sets the session-local tablespace (see
+ * swap_global_temp_relation_files()).  This also sets it in pg_class, so that
+ * the change applies to future sessions too, as with ATExecSetTableSpace().
+ * The caller must hold AccessExclusiveLock on the table.
+ */
+static void
+SetGlobalTempTableSpaceAfterRewrite(Oid tableOid, Oid newTableSpace)
+{
+	Relation	rel;
+	Oid			reltoastrelid;
+	List	   *reltoastidxids = NIL;
+	ListCell   *lc;
+
+	rel = relation_open(tableOid, NoLock);
+	Assert(RelationIsGlobalTemp(rel));
+	reltoastrelid = rel->rd_rel->reltoastrelid;
+	if (CheckRelationTableSpaceMove(rel, newTableSpace))
+		SetRelationTableSpace(rel, newTableSpace, InvalidRelFileNumber);
+	relation_close(rel, NoLock);
+
+	if (OidIsValid(reltoastrelid))
+	{
+		Relation	toastRel = relation_open(reltoastrelid,
+											 AccessExclusiveLock);
+
+		reltoastidxids = RelationGetIndexList(toastRel);
+		if (CheckRelationTableSpaceMove(toastRel, newTableSpace))
+			SetRelationTableSpace(toastRel, newTableSpace,
+								  InvalidRelFileNumber);
+		relation_close(toastRel, NoLock);
+	}
+
+	foreach(lc, reltoastidxids)
+	{
+		Relation	indexRel = relation_open(lfirst_oid(lc),
+											 AccessExclusiveLock);
+
+		if (CheckRelationTableSpaceMove(indexRel, newTableSpace))
+			SetRelationTableSpace(indexRel, newTableSpace,
+								  InvalidRelFileNumber);
+		relation_close(indexRel, NoLock);
+	}
+
+	CommandCounterIncrement();
+}
+
+/*
  *		renameatt_check			- basic sanity checks before attribute rename
  */
 static void
@@ -6258,14 +6313,30 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 						 errmsg("cannot rewrite temporary tables of other sessions")));
 
 			/*
-			 * Rewriting global temporary tables is not supported yet.
+			 * Don't allow rewriting a global temporary table if another
+			 * session has data in it.  We have no way to rewrite the local
+			 * storage of another backend, and its existing data would not
+			 * match the new table definition.  If no other session has data,
+			 * we only need to rewrite this session's storage.  Other sessions
+			 * may have empty storage for the table, but that doesn't need to
+			 * be rewritten.  The AccessExclusiveLock that we hold prevents
+			 * them from adding data until we're done.
 			 */
-			if (RelationIsGlobalTemp(OldHeap))
+			if (RelationIsGlobalTemp(OldHeap) &&
+				OtherSessionHasGlobalTempData(tab->relid))
 				ereport(ERROR,
 						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("cannot rewrite global temporary table \"%s\"",
-							   RelationGetRelationName(OldHeap)),
-						errdetail("ALTER TABLE commands that require a table rewrite are not yet supported for global temporary tables."));
+						errmsg("cannot rewrite global temporary table \"%s\" because it is being used in another session",
+							   RelationGetRelationName(OldHeap)));
+
+			/*
+			 * The TOAST table of a global temporary table is swapped by
+			 * content, rather than by links, so it must be locked too.
+			 */
+			if (RelationIsGlobalTemp(OldHeap) &&
+				OidIsValid(OldHeap->rd_rel->reltoastrelid))
+				LockRelationOid(OldHeap->rd_rel->reltoastrelid,
+								AccessExclusiveLock);
 
 			/*
 			 * Select destination tablespace (same as original unless user
@@ -6341,15 +6412,33 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 			 * the table's new relfrozenxid because we rewrote all the tuples
 			 * in ATRewriteTable, so no older Xid remains in the table.  Also,
 			 * we never try to swap toast tables by content, since we have no
-			 * interest in letting this code work on system catalogs.
+			 * interest in letting this code work on system catalogs, except
+			 * for global temporary tables, whose toast tables must always be
+			 * swapped by content, since only this session's storage is
+			 * swapped (see swap_global_temp_relation_files()).
 			 */
 			finish_heap_swap(tab->relid, OIDNewHeap,
-							 false, false, true,
+							 false,
+							 persistence == RELPERSISTENCE_GLOBAL_TEMP,
+							 true,
 							 !OidIsValid(tab->newTableSpace),
 							 true,	/* reindex */
 							 RecentXmin,
 							 ReadNextMultiXactId(),
 							 persistence);
+
+			/*
+			 * For a global temporary table, swapping the storage only changed
+			 * the session-local tablespace of the table and its toast table,
+			 * so if a new tablespace was requested, set it in pg_class too.
+			 */
+			if (persistence == RELPERSISTENCE_GLOBAL_TEMP &&
+				OidIsValid(tab->newTableSpace))
+			{
+				CommandCounterIncrement();
+				SetGlobalTempTableSpaceAfterRewrite(tab->relid,
+													tab->newTableSpace);
+			}
 
 			InvokeObjectPostAlterHook(RelationRelationId, tab->relid, 0);
 		}
@@ -6511,6 +6600,22 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap)
 		Assert(CheckRelationOidLockedByMe(OIDNewHeap, AccessExclusiveLock,
 										  false));
 		newrel = table_open(OIDNewHeap, NoLock);
+
+		/*
+		 * For a global temporary table, the TOAST tables are swapped by
+		 * content (see ATRewriteTables), so any TOAST pointers written into
+		 * the new heap must use the old TOAST table's OID.  This works in the
+		 * same way as for REPACK (see copy_table_data()).  The old table is
+		 * guaranteed to have a TOAST table if the new one does, since
+		 * ATRewriteCatalogs() has already created one if needed, and
+		 * make_new_heap() gives the new table one if the old table has one.
+		 */
+		if (RelationIsGlobalTemp(oldrel) &&
+			OidIsValid(newrel->rd_rel->reltoastrelid))
+		{
+			Assert(OidIsValid(oldrel->rd_rel->reltoastrelid));
+			newrel->rd_toastoid = oldrel->rd_rel->reltoastrelid;
+		}
 	}
 	else
 		newrel = NULL;
@@ -6909,6 +7014,9 @@ ATRewriteTable(AlteredTableInfo *tab, Oid OIDNewHeap)
 		FreeBulkInsertState(bistate);
 
 		table_finish_bulk_insert(newrel, ti_options);
+
+		/* Reset rd_toastoid just to be tidy */
+		newrel->rd_toastoid = InvalidOid;
 
 		table_close(newrel, NoLock);
 	}
@@ -10628,8 +10736,12 @@ ATExecAddIndex(AlteredTableInfo *tab, Relation rel,
 	 * session (e.g., to remove redundant GROUP BY columns), and they may be
 	 * referenced by foreign keys.  The same check is made in
 	 * ATExecAddIndexConstraint(), for ADD CONSTRAINT ... USING INDEX.
+	 *
+	 * If the table is going to be rewritten, the index will be built in phase
+	 * 3, and ATRewriteTables() will make a similar check, so leave it to that
+	 * to report the error.
 	 */
-	if (RelationIsGlobalTemp(rel) &&
+	if (RelationIsGlobalTemp(rel) && tab->rewrite == 0 &&
 		OtherSessionHasGlobalTempData(RelationGetRelid(rel)))
 		ereport(ERROR,
 				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),

@@ -1,16 +1,21 @@
-# Test rewriting global temporary tables (REPACK, CLUSTER, VACUUM FULL, and
-# SET TABLESPACE) while other sessions are using them
+# Test rewriting global temporary tables (REPACK, CLUSTER, VACUUM FULL, SET
+# TABLESPACE, and ALTER TABLE) while other sessions are using them
 #
 # A rewrite only replaces the rewriting session's storage, so other sessions
 # keep their own data.  REPACK, CLUSTER, and VACUUM FULL only take
 # ShareUpdateExclusiveLock on a global temporary table, so they don't block,
 # or get blocked by, other sessions reading and writing the table, but they
 # do conflict with VACUUM, another rewrite, and DDL.
+#
+# ALTER TABLE commands that rewrite the table change its definition for all
+# sessions, so they are only allowed if no other session has data in the
+# table.
 
 setup
 {
   CREATE GLOBAL TEMP TABLE gtt (key int PRIMARY KEY, val text);
   CREATE INDEX gtt_val_idx ON gtt (val);
+  CREATE ACCESS METHOD gtt_heap2 TYPE TABLE HANDLER heap_tableam_handler;
 
   -- This session's global temporary relations
   CREATE VIEW gtt_used AS
@@ -37,6 +42,7 @@ teardown
 {
   DROP VIEW gtt_used, gtt_tablespaces;
   DROP TABLE gtt;
+  DROP ACCESS METHOD gtt_heap2;
 }
 
 session s1
@@ -58,6 +64,25 @@ step tsdef1
 }
 step dropts1 { DROP TABLESPACE gtt_tblspc; }
 step where1 { SELECT * FROM gtt_tablespaces ORDER BY 1; }
+step alter1
+{
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+}
+step setam1 { ALTER TABLE gtt SET ACCESS METHOD gtt_heap2; }
+step altts1
+{
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    SET TABLESPACE gtt_tblspc;
+}
+step def1
+{
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+}
 
 session s2
 step b2 { BEGIN; }
@@ -73,6 +98,8 @@ step clusall2 { CLUSTER; }
 step used2 { SELECT * FROM gtt_used ORDER BY rel; }
 step disc2 { DISCARD GLOBAL TEMP; }
 step where2 { SELECT * FROM gtt_tablespaces ORDER BY 1; }
+step del2 { DELETE FROM gtt; }
+step sel2x { SELECT key, pg_typeof(key), val, extra FROM gtt ORDER BY key; }
 step tsdef2
 {
   ALTER TABLE gtt SET TABLESPACE pg_default;
@@ -109,3 +136,22 @@ permutation mkts1 ts1 tsidx1 ins2 where2 tsdef1 where1 dropts1 disc2 dropts1
 # Moving the table back to its original tablespace, in a session that still
 # has its storage there, changes the tablespace in pg_class too
 permutation mkts1 ins1 ins2 ts1 tsidx1 tsdef2 where1 where2 sel2 dropts1 tsdef1 where1 dropts1
+
+# A rewriting ALTER TABLE fails if another session has data in the table
+permutation ins1 ins2 alter1 setam1 def1 sel1 sel2
+permutation ins1 ins2 del2 alter1 setam1 def1 sel1 sel2
+permutation ins1 b2 ins2 alter1 c2 def1 sel1 sel2
+
+# It succeeds if other sessions have no data in the table, including when they
+# have empty storage for it (which isn't rewritten), and those sessions then
+# use the new definition
+permutation ins1 ins2 del2 vac2 alter1 setam1 def1 sel1 ins2b sel2x
+permutation ins1 ins2 disc2 alter1 setam1 def1 sel1 ins2b sel2x
+
+# A session that has only read the table blocks the ALTER TABLE until its
+# transaction ends, but doesn't make it fail
+permutation ins1 b2 sel2 alter1 c2 def1 sel1 ins2b sel2x
+
+# A rewriting ALTER TABLE that also changes the tablespace sets it in pg_class
+# too, so sessions that start using the table later use the new tablespace
+permutation mkts1 ins1 altts1 where1 ins2 where2 sel2 tsdef1 where1 disc2 dropts1

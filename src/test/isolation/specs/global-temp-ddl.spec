@@ -4,13 +4,14 @@
 # subtransaction that is rolled back afterwards, and reports whether each
 # command succeeded.  Each permutation first puts session s2 into a different
 # state.  Commands that need to check or rebuild existing data (validating a
-# constraint, or building a unique index for a constraint) must fail if s2 has
-# data in the table, since s1 cannot see that data.  Commands that don't need
-# to check existing data must succeed.
+# constraint, building a unique index for a constraint, or rewriting the
+# table) must fail if s2 has data in the table, since s1 cannot see that data.
+# Commands that don't need to check existing data must succeed.
 
 setup
 {
   CREATE DOMAIN gtt_dom AS int;
+  CREATE ACCESS METHOD gtt_heap2 TYPE TABLE HANDLER heap_tableam_handler;
   CREATE GLOBAL TEMP TABLE gtt_ref (a int PRIMARY KEY);
   CREATE GLOBAL TEMP TABLE gtt (a int, b int, c box, d gtt_dom);
   ALTER TABLE gtt ADD CONSTRAINT gtt_b_check CHECK (b > 0) NOT VALID;
@@ -53,8 +54,12 @@ setup
       ('ALTER DOMAIN gtt_dom SET NOT NULL'),
       ('ALTER TABLE gtt_parted ALTER COLUMN b SET NOT NULL'),
       ('ALTER TABLE gtt_parted ATTACH PARTITION gtt_new_part FOR VALUES IN (2)'),
-      -- Needs to rewrite the table (not supported, even with no other sessions)
+      -- Need to rewrite the table
       ('ALTER TABLE gtt ALTER COLUMN a TYPE bigint'),
+      ('ALTER TABLE gtt ADD COLUMN e float8 DEFAULT random()'),
+      ('ALTER TABLE gtt ADD COLUMN e int GENERATED ALWAYS AS (a + b) STORED'),
+      ('ALTER TABLE gtt SET ACCESS METHOD gtt_heap2'),
+      ('ALTER TABLE gtt_parted ALTER COLUMN b TYPE bigint'),
       -- Don't need to check existing data
       ('ALTER TABLE gtt ADD CHECK (a > 0) NOT VALID'),
       ('ALTER TABLE gtt ADD NOT NULL b NOT VALID'),
@@ -78,6 +83,7 @@ teardown
   DROP FUNCTION run_ddl(), try_ddl(text);
   DROP TABLE gtt, gtt_ref, gtt_parted, gtt_new_part;
   DROP DOMAIN gtt_dom;
+  DROP ACCESS METHOD gtt_heap2;
 }
 
 session s1
