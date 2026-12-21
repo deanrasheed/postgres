@@ -561,6 +561,37 @@ gtt_part2_a_idx |f         |f
 (3 rows)
 
 
+starting permutation: ins2 idx1 state2 trunc2 state2 ins2more plan2 sel2
+step ins2: INSERT INTO gtt SELECT x, 's2 row ' || x FROM generate_series(1, 10) x;
+step idx1: CREATE INDEX gtt_b_idx ON gtt (b);
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |f          |f          
+(1 row)
+
+step trunc2: TRUNCATE gtt;
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |t          |t          
+(1 row)
+
+step ins2more: INSERT INTO gtt VALUES (11, 's2 row 11');
+step plan2: EXPLAIN (COSTS OFF) SELECT * FROM gtt WHERE b = 's2 row 5';
+QUERY PLAN                          
+------------------------------------
+Index Scan using gtt_b_idx on gtt   
+  Index Cond: (b = 's2 row 5'::text)
+(2 rows)
+
+step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
+ a|b        
+--+---------
+11|s2 row 11
+(1 row)
+
+
 starting permutation: open2 pk1 b2 ins2 r2 pkstate2 ins2 ins2dup
 step open2: SELECT count(*) FROM gtt;
 count
@@ -787,4 +818,31 @@ step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
  5|s2 row 5 
 11|s2 row 11
 (2 rows)
+
+
+starting permutation: idx1 ins2 b2 disc2 trunc1 ins2 sel2 c2 state2 sel2
+step idx1: CREATE INDEX gtt_b_idx ON gtt (b);
+step ins2: INSERT INTO gtt SELECT x, 's2 row ' || x FROM generate_series(1, 10) x;
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step trunc1: TRUNCATE gtt;
+step ins2: INSERT INTO gtt SELECT x, 's2 row ' || x FROM generate_series(1, 10) x;
+step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
+a|b       
+-+--------
+5|s2 row 5
+(1 row)
+
+step c2: COMMIT;
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |t          |t          
+(1 row)
+
+step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
+a|b       
+-+--------
+5|s2 row 5
+(1 row)
 

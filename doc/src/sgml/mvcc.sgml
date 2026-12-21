@@ -982,6 +982,9 @@ ERROR:  could not serialize access due to read/write dependencies among transact
          <literal>ACCESS SHARE</literal> locks on any other referenced
          tables).  In general, this lock mode will be acquired by any
          command that <emphasis>modifies data</emphasis> in a table.
+         <command>TRUNCATE</command> also acquires this lock mode, rather
+         than <literal>ACCESS EXCLUSIVE</literal>, on a global temporary
+         table, since it only affects the current session's data.
         </para>
        </listitem>
       </varlistentry>
