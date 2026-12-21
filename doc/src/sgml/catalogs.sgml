@@ -1928,7 +1928,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
    values that will be used in a new session, but certain values may become
    session-specific as global temporary relations are used.  To retrieve the
    actual values in effect in a particular session, use
-   <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>.
+   <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
+   or refer to <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link>.
   </para>
 
   <table>
@@ -2036,7 +2037,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For a global temporary relation, the session-specific
        <structfield>relfilenode</structfield> value returned by
        <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link>.
       </para></entry>
      </row>
 
@@ -2057,7 +2059,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For a global temporary relation, the session-specific
        <structfield>reltablespace</structfield> value returned by
        <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link>.
       </para></entry>
      </row>
 
@@ -2080,7 +2083,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For a global temporary relation, the session-specific
        <structfield>relpages</structfield> value returned by
        <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link>.
       </para></entry>
      </row>
 
@@ -2102,7 +2106,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For a global temporary relation, the session-specific
        <structfield>reltuples</structfield> value returned by
        <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link>.
       </para></entry>
      </row>
 
@@ -2125,7 +2130,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For a global temporary relation, the session-specific
        <structfield>relallvisible</structfield> value returned by
        <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link>.
       </para></entry>
      </row>
 
@@ -2154,7 +2160,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For a global temporary relation, the session-specific
        <structfield>relallfrozen</structfield> value returned by
        <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-class"><structname>pg_effective_class</structname></link>.
       </para></entry>
      </row>
 
@@ -4486,7 +4493,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
    values that will be used in a new session, but certain values may become
    session-specific as global temporary relations are used.  To retrieve the
    actual values in effect in a particular session, use
-   <link linkend="pg-global-temp-index-info"><function>pg_global_temp_index_info()</function></link>.
+   <link linkend="pg-global-temp-index-info"><function>pg_global_temp_index_info()</function></link>,
+   or refer to <link linkend="view-pg-effective-index"><structname>pg_effective_index</structname></link>.
   </para>
 
   <table>
@@ -4621,7 +4629,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For an index on a global temporary table, the session-specific
        <structfield>indisvalid</structfield> value returned by
        <link linkend="pg-global-temp-index-info"><function>pg_global_temp_index_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-index"><structname>pg_effective_index</structname></link>.
       </para></entry>
      </row>
 
@@ -4650,7 +4659,8 @@ SCRAM-SHA-256$<replaceable>&lt;iteration count&gt;</replaceable>:<replaceable>&l
        For an index on a global temporary table, the session-specific
        <structfield>indisready</structfield> value returned by
        <link linkend="pg-global-temp-index-info"><function>pg_global_temp_index_info()</function></link>,
-       if non-null, takes precedence over the value from this catalog.
+       if non-null, takes precedence over the value from this catalog.  See also
+       <link linkend="view-pg-effective-index"><structname>pg_effective_index</structname></link>.
       </para></entry>
      </row>
 

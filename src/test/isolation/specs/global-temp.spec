@@ -49,6 +49,12 @@ step vacuum1 { VACUUM gtt; }
 step drop1 { DROP TABLE gtt; }
 step create1 { CREATE GLOBAL TEMP TABLE gtt2 (a int); }
 step drop2_1 { DROP TABLE gtt2; }
+step views1
+{
+  SELECT tablename, initialized, has_data FROM pg_global_temp_tables
+   WHERE tablename IN ('gtt', 'gtt_parted', 'gtt_p1', 'gtt_p2', 'gtt_delete')
+   ORDER BY 1;
+}
 
 session s2
 step b2 { BEGIN; }
@@ -69,6 +75,12 @@ step analyze2 { ANALYZE gtt; }
 step drop2 { DROP TABLE gtt; }
 step dropd2 { DROP TABLE gtt_delete; }
 step drop2_2 { DROP TABLE gtt2; }
+step views2
+{
+  SELECT tablename, initialized, has_data FROM pg_global_temp_tables
+   WHERE tablename IN ('gtt', 'gtt_parted', 'gtt_p1', 'gtt_p2', 'gtt_delete')
+   ORDER BY 1;
+}
 
 # Each session sees only its own data
 permutation ins1 ins2 sel1 sel2 used1 used2
@@ -120,3 +132,6 @@ permutation create1 drop2_2 b1 prep1 cprep1
 permutation create1 b1 drop2_2 prep1 cprep1
 permutation create1 b1 drop2_2 sel1 prep1
 permutation create1 b1 drop2_1 prep1
+
+# pg_global_temp_tables shows each session's own state of the tables
+permutation ins1 views1 views2 insp2 views2 disc1 views1 views2

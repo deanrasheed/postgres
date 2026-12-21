@@ -80,6 +80,14 @@ step reidxt2 { REINDEX TABLE gtt; }
 step del2 { DELETE FROM gtt; }
 step vac2 { VACUUM gtt; }
 step disc2 { DISCARD GLOBAL TEMP; }
+step effidx2
+{
+  SELECT indexrelid::regclass AS idx, indisvalid, indisready
+    FROM pg_effective_index
+   WHERE indrelid IN ('gtt'::regclass, 'gtt_parted'::regclass,
+                     'gtt_part1'::regclass, 'gtt_part2'::regclass)
+   ORDER BY 1;
+}
 step pins2 { INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2'); }
 step pidx2 { CREATE INDEX gtt_parted_a_idx ON gtt_parted (a); }
 step pstate2
@@ -159,3 +167,8 @@ permutation pins2 ppidx1 pstate2 popen2 pstate2 preidx2 pstate2 preidx2b
 permutation ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2
 permutation pins2 ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2
             preidx2 pstate2
+
+# pg_effective_index shows indexes as invalid in s2 if s2 had data when they
+# were created, even before s2 has opened them
+permutation ins2 idx1 effidx2 reidx2 effidx2
+permutation pins2 ppidx1 effidx2

@@ -513,3 +513,50 @@ gtt_part1_a_idx |t           |t           |t          |t
 gtt_part2_a_idx |t           |t           |f          |f          
 (3 rows)
 
+
+starting permutation: ins2 idx1 effidx2 reidx2 effidx2
+step ins2: INSERT INTO gtt SELECT x, 's2 row ' || x FROM generate_series(1, 10) x;
+step idx1: CREATE INDEX gtt_b_idx ON gtt (b);
+step effidx2: 
+  SELECT indexrelid::regclass AS idx, indisvalid, indisready
+    FROM pg_effective_index
+   WHERE indrelid IN ('gtt'::regclass, 'gtt_parted'::regclass,
+                     'gtt_part1'::regclass, 'gtt_part2'::regclass)
+   ORDER BY 1;
+
+idx      |indisvalid|indisready
+---------+----------+----------
+gtt_b_idx|f         |f         
+(1 row)
+
+step reidx2: REINDEX INDEX gtt_b_idx;
+step effidx2: 
+  SELECT indexrelid::regclass AS idx, indisvalid, indisready
+    FROM pg_effective_index
+   WHERE indrelid IN ('gtt'::regclass, 'gtt_parted'::regclass,
+                     'gtt_part1'::regclass, 'gtt_part2'::regclass)
+   ORDER BY 1;
+
+idx      |indisvalid|indisready
+---------+----------+----------
+gtt_b_idx|t         |t         
+(1 row)
+
+
+starting permutation: pins2 ppidx1 effidx2
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step ppidx1: CREATE INDEX gtt_parted_a_idx ON gtt_parted (a);
+step effidx2: 
+  SELECT indexrelid::regclass AS idx, indisvalid, indisready
+    FROM pg_effective_index
+   WHERE indrelid IN ('gtt'::regclass, 'gtt_parted'::regclass,
+                     'gtt_part1'::regclass, 'gtt_part2'::regclass)
+   ORDER BY 1;
+
+idx             |indisvalid|indisready
+----------------+----------+----------
+gtt_parted_a_idx|f         |t         
+gtt_part1_a_idx |f         |f         
+gtt_part2_a_idx |f         |f         
+(3 rows)
+
