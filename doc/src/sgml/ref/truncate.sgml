@@ -108,19 +108,25 @@ TRUNCATE [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ 
   </para>
 
   <para>
-   <command>TRUNCATE</command> is not currently supported for global
-   temporary tables.  Use <command>DELETE</command> instead, or
-   <link linkend="sql-discard"><command>DISCARD GLOBAL TEMP</command></link>
-   to remove the current session's data from all global temporary tables.
-  </para>
-
-  <para>
    <command>TRUNCATE</command> acquires an <literal>ACCESS EXCLUSIVE</literal> lock on each
    table it operates on, which blocks all other concurrent operations
    on the table.  When <literal>RESTART IDENTITY</literal> is specified, any
    sequences that are to be restarted are likewise locked exclusively.
    If concurrent access to a table is required, then
    the <command>DELETE</command> command should be used instead.
+  </para>
+
+  <para>
+   <command>TRUNCATE</command> of a global temporary table only removes the
+   current session's data from the table (and its indexes and
+   <acronym>TOAST</acronym> table), leaving the data of other sessions
+   untouched.  So rather than an <literal>ACCESS EXCLUSIVE</literal> lock, it
+   only acquires a <literal>ROW EXCLUSIVE</literal> lock on the table, which
+   does not block other sessions using the table, but does block schema
+   changes to it.  This also applies to any inheritance children or partitions
+   of the table that are global temporary tables, and to any global temporary
+   tables truncated because of <literal>CASCADE</literal>.  As with other
+   tables, the truncation is rolled back if the transaction does not commit.
   </para>
 
   <para>

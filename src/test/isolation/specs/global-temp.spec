@@ -38,6 +38,7 @@ step prep1 { PREPARE TRANSACTION 'gtt'; }
 step cprep1 { COMMIT PREPARED 'gtt'; }
 step ins1 { INSERT INTO gtt VALUES (1, 's1'); }
 step sel1 { SELECT * FROM gtt; }
+step ins1b { INSERT INTO gtt VALUES (2, 's1'); }
 step insp1 { INSERT INTO gtt_parted VALUES (1, 's1 p1'), (2, 's1 p2'); }
 step selp1 { SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key; }
 step insd1 { INSERT INTO gtt_delete VALUES (1, 's1'); }
@@ -63,6 +64,8 @@ step flood1
   END;
   $$;
 }
+step trunc1 { TRUNCATE gtt; }
+step lock1 { LOCK TABLE gtt IN ACCESS EXCLUSIVE MODE; }
 step views1
 {
   SELECT tablename, initialized, has_data FROM pg_global_temp_tables
@@ -89,6 +92,8 @@ step analyze2 { ANALYZE gtt; }
 step drop2 { DROP TABLE gtt; }
 step dropd2 { DROP TABLE gtt_delete; }
 step drop2_2 { DROP TABLE gtt2; }
+step trunc2 { TRUNCATE gtt; }
+step truncp2 { TRUNCATE gtt_parted; }
 step views2
 {
   SELECT tablename, initialized, has_data FROM pg_global_temp_tables
@@ -162,3 +167,15 @@ permutation create1 b1 drop2_1 prep1
 
 # pg_global_temp_tables shows each session's own state of the tables
 permutation ins1 views1 views2 insp2 views2 disc1 views1 views2
+
+# TRUNCATE only affects the session's own data, and only takes
+# RowExclusiveLock, so it doesn't block, or get blocked by, other sessions
+# using the table, or truncating it at the same time
+permutation ins1 ins2 b1 sel1 trunc2 sel2 c1 sel1 used2
+permutation ins1 ins2 b2 trunc2 ins1b sel1 sel2 c2 sel1 sel2
+permutation ins1 ins2 b1 trunc1 b2 trunc2 c1 c2 sel1 sel2
+permutation insp1 insp2 b1 selp1 truncp2 selp2 c1 selp1 selp2
+
+# ... but it does conflict with DDL and explicit table locks
+permutation ins2 b1 lock1 trunc2 c1 sel2
+permutation ins2 b2 trunc2 drop1 c2 used2
