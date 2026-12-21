@@ -41,6 +41,7 @@ setup { SET enable_seqscan = off; SET enable_bitmapscan = off; }
 step ins1 { INSERT INTO gtt SELECT x, 's1 row ' || x FROM generate_series(1, 10) x; }
 step idx1 { CREATE INDEX gtt_b_idx ON gtt (b); }
 step uidx1 { CREATE UNIQUE INDEX gtt_a_uidx ON gtt (a); }
+step trunc1 { TRUNCATE gtt; }
 step pk1 { ALTER TABLE gtt ADD CONSTRAINT gtt_pkey PRIMARY KEY (a); }
 step dropidx1 { DROP INDEX gtt_b_idx; }
 step sel1 { SELECT * FROM gtt WHERE b = 's1 row 5'; }
@@ -94,6 +95,7 @@ step reidxt2 { REINDEX TABLE gtt; }
 step del2 { DELETE FROM gtt; }
 step vac2 { VACUUM gtt; }
 step disc2 { DISCARD GLOBAL TEMP; }
+step trunc2 { TRUNCATE gtt; }
 step effidx2
 {
   SELECT indexrelid::regclass AS idx, indisvalid, indisready
@@ -187,6 +189,10 @@ permutation pins2 ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2
 permutation ins2 idx1 effidx2 reidx2 effidx2
 permutation pins2 ppidx1 effidx2
 
+# TRUNCATE in s2 rebuilds its (now empty) copy of the index, so it becomes
+# valid in s2
+permutation ins2 idx1 state2 trunc2 state2 ins2more plan2 sel2
+
 # s2 has opened the table, but has no data, when s1 adds a primary key, and s2
 # then first uses the index in a transaction that rolls back: the index
 # remains valid in s2, and uniqueness is enforced, even though s2's copy of
@@ -217,3 +223,7 @@ permutation rins2 ridx1 raltype2 rsel2b
 # s2 rebuilds an invalid index, and then inserts more data in the same
 # transaction, which must be added to the index
 permutation ins2 idx1 b2 reidx2 ins2more c2 state2 sel2
+
+# s2 discards its data, and then receives an invalidation message for the
+# table's indexes from s1, before it reopens the table in the same transaction
+permutation idx1 ins2 b2 disc2 trunc1 ins2 sel2 c2 state2 sel2
