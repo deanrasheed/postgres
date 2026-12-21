@@ -1,0 +1,298 @@
+Parsed test spec with 2 sessions
+
+starting permutation: ins1 ins2 repack1 sel1 sel2 vacfull2 sel1 sel2 clus1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step repack1: REPACK gtt;
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+step vacfull2: VACUUM FULL gtt;
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+step clus1: CLUSTER gtt USING gtt_val_idx;
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+
+starting permutation: ins1 ins2 b1 repack1 ins2b sel2 vac2 c1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step b1: BEGIN;
+step repack1: REPACK gtt;
+step ins2b: INSERT INTO gtt VALUES (3, 's2 row 3');
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+  3|s2 row 3
+(3 rows)
+
+step vac2: VACUUM gtt; <waiting ...>
+step c1: COMMIT;
+step vac2: <... completed>
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+  3|s2 row 3
+(3 rows)
+
+
+starting permutation: ins1 ins2 b1 clus1 repack2 c1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step b1: BEGIN;
+step clus1: CLUSTER gtt USING gtt_val_idx;
+step repack2: REPACK gtt; <waiting ...>
+step c1: COMMIT;
+step repack2: <... completed>
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+
+starting permutation: ins1 ins2 b2 ins2b vacfull1 c2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step b2: BEGIN;
+step ins2b: INSERT INTO gtt VALUES (3, 's2 row 3');
+step vacfull1: VACUUM FULL gtt;
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+  3|s2 row 3
+(3 rows)
+
+
+starting permutation: ins1 ins2 addcol2 vacfull2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step addcol2: ALTER TABLE gtt ADD COLUMN extra int DEFAULT 42;
+step vacfull2: VACUUM FULL gtt;
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     |extra
+---+--------+-----
+  1|s1 row 1|   42
+  2|s1 row 2|   42
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     |extra
+---+--------+-----
+  1|s2 row 1|   42
+  2|s2 row 2|   42
+(2 rows)
+
+
+starting permutation: ins1 clus1 clusall2 used2 ins2 clusall2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step clus1: CLUSTER gtt USING gtt_val_idx;
+step clusall2: CLUSTER;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step clusall2: CLUSTER;
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+
+starting permutation: mkts1 ins2 ins1 ts1 tsidx1 where1 where2 ins2b sel1 sel2 tsdef1 where1 dropts1
+step mkts1: CREATE TABLESPACE gtt_tblspc LOCATION '';
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ts1: ALTER TABLE gtt SET TABLESPACE gtt_tblspc;
+step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE gtt_tblspc;
+step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |gtt_tblspc       |gtt_tblspc      
+gtt_pkey|gtt_tblspc       |gtt_tblspc      
+(2 rows)
+
+step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |gtt_tblspc       |pg_default      
+gtt_pkey|gtt_tblspc       |pg_default      
+(2 rows)
+
+step ins2b: INSERT INTO gtt VALUES (3, 's2 row 3');
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+  3|s2 row 3
+(3 rows)
+
+step tsdef1: 
+  ALTER TABLE gtt SET TABLESPACE pg_default;
+  ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
+
+step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |pg_default       |pg_default      
+gtt_pkey|pg_default       |pg_default      
+(2 rows)
+
+step dropts1: DROP TABLESPACE gtt_tblspc;
+
+starting permutation: mkts1 ts1 tsidx1 ins2 where2 tsdef1 where1 dropts1 disc2 dropts1
+step mkts1: CREATE TABLESPACE gtt_tblspc LOCATION '';
+step ts1: ALTER TABLE gtt SET TABLESPACE gtt_tblspc;
+step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE gtt_tblspc;
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |gtt_tblspc       |gtt_tblspc      
+gtt_pkey|gtt_tblspc       |gtt_tblspc      
+(2 rows)
+
+step tsdef1: 
+  ALTER TABLE gtt SET TABLESPACE pg_default;
+  ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
+
+step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |pg_default       |pg_default      
+gtt_pkey|pg_default       |pg_default      
+(2 rows)
+
+step dropts1: DROP TABLESPACE gtt_tblspc;
+ERROR:  tablespace "gtt_tblspc" is not empty
+step disc2: DISCARD GLOBAL TEMP;
+step dropts1: DROP TABLESPACE gtt_tblspc;
+
+starting permutation: mkts1 ins1 ins2 ts1 tsidx1 tsdef2 where1 where2 sel2 dropts1 tsdef1 where1 dropts1
+step mkts1: CREATE TABLESPACE gtt_tblspc LOCATION '';
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step ts1: ALTER TABLE gtt SET TABLESPACE gtt_tblspc;
+step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE gtt_tblspc;
+step tsdef2: 
+  ALTER TABLE gtt SET TABLESPACE pg_default;
+  ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
+
+step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |pg_default       |gtt_tblspc      
+gtt_pkey|pg_default       |gtt_tblspc      
+(2 rows)
+
+step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |pg_default       |pg_default      
+gtt_pkey|pg_default       |pg_default      
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+step dropts1: DROP TABLESPACE gtt_tblspc;
+ERROR:  tablespace "gtt_tblspc" is not empty
+step tsdef1: 
+  ALTER TABLE gtt SET TABLESPACE pg_default;
+  ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
+
+step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |pg_default       |pg_default      
+gtt_pkey|pg_default       |pg_default      
+(2 rows)
+
+step dropts1: DROP TABLESPACE gtt_tblspc;

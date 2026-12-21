@@ -162,8 +162,16 @@ create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
 	{
 		StdRdOptToastValueType value_type;
 
-		/* Normal mode, normal check */
-		if (!needs_toast_table(rel))
+		/*
+		 * Normal mode, normal check.  However, when rewriting a global
+		 * temporary table that has a toast table, the new heap must have one
+		 * too, even if it seems not to need one, because other sessions may
+		 * still be using the old toast table, so the toast tables must be
+		 * swapped by content rather than by links.
+		 */
+		if (!needs_toast_table(rel) &&
+			!(OidIsValid(OIDOldToast) &&
+			  rel->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP))
 			return false;
 
 		value_type = RelationGetToastValueType(rel, STDRD_OPTION_TOAST_VALUE_TYPE_OID);

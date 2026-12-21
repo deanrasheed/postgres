@@ -2176,11 +2176,19 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
     </para>
 
     <para>
+     <xref linkend="sql-repack"/>, <xref linkend="sql-cluster"/>, and
+     <command>VACUUM FULL</command> only rewrite the current session's data
+     in a global temporary table, and do not block other sessions using the
+     table.  <command>ALTER TABLE ... SET TABLESPACE</command> moves the
+     current session's data, and sets the tablespace that sessions starting
+     to use the table afterwards will use, but other sessions already using
+     the table keep their data in the old tablespace.
+    </para>
+
+    <para>
      The following are not yet supported for global temporary tables:
      <command>ALTER TABLE</command> forms that rewrite the table (such as
-     changing a column's data type), <command>ALTER TABLE ... SET
-     TABLESPACE</command>, <xref linkend="sql-repack"/>, <xref linkend="sql-cluster"/>,
-     <command>VACUUM FULL</command>, identity and serial columns, and
+     changing a column's data type), identity and serial columns, and
      global temporary sequences.  <xref linkend="sql-analyze"/> collects
      only table-level statistics (the row count and number of pages) for
      global temporary tables, not per-column or extended statistics.

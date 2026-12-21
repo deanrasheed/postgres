@@ -3962,11 +3962,35 @@ CheckRelationTableSpaceMove(Relation rel, Oid newTableSpaceId)
 	/*
 	 * No work if no change in tablespace.  Note that MyDatabaseTableSpace is
 	 * stored as 0.
+	 *
+	 * For a global temporary relation, rd_rel->reltablespace is the
+	 * tablespace of this session's storage, which might differ from the
+	 * tablespace in pg_class (used by future sessions), if another session
+	 * moved the relation after this session started using it.  So there is
+	 * only no work to do if neither of them changes.
 	 */
 	oldTableSpaceId = rel->rd_rel->reltablespace;
 	if (newTableSpaceId == oldTableSpaceId ||
 		(newTableSpaceId == MyDatabaseTableSpace && oldTableSpaceId == 0))
-		return false;
+	{
+		HeapTuple	tuple;
+
+		if (!RelationIsGlobalTemp(rel))
+			return false;
+
+		/* NB: get_rel_tablespace() would return the session-local value */
+		tuple = SearchSysCache1(RELOID,
+								ObjectIdGetDatum(RelationGetRelid(rel)));
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "cache lookup failed for relation %u",
+				 RelationGetRelid(rel));
+		oldTableSpaceId = ((Form_pg_class) GETSTRUCT(tuple))->reltablespace;
+		ReleaseSysCache(tuple);
+
+		if (newTableSpaceId == oldTableSpaceId ||
+			(newTableSpaceId == MyDatabaseTableSpace && oldTableSpaceId == 0))
+			return false;
+	}
 
 	/*
 	 * We cannot support moving mapped relations into different tablespaces.
@@ -3998,7 +4022,8 @@ CheckRelationTableSpaceMove(Relation rel, Oid newTableSpaceId)
 
 /*
  * SetRelationTableSpace
- *		Set new reltablespace and relfilenumber in pg_class entry.
+ *		Set new reltablespace and relfilenumber in pg_class entry (and the
+ *		session-local values, for a global temporary relation).
  *
  * newTableSpaceId is the new tablespace for the relation, and
  * newRelFilenumber its new filenumber.  If newRelFilenumber is
@@ -4020,18 +4045,16 @@ SetRelationTableSpace(Relation rel,
 	HeapTuple	tuple;
 	ItemPointerData otid;
 	Form_pg_class rd_rel;
+	GtrInfo    *gtr_info;
 	Oid			reloid = RelationGetRelid(rel);
 
 	Assert(CheckRelationTableSpaceMove(rel, newTableSpaceId));
 
 	/*
-	 * Changing the tablespace of a global temporary relation with storage is
-	 * not supported yet (see ATPrepSetTableSpace() and reindex_index()).
+	 * Get a modifiable copy of the relation's pg_class row and, for a global
+	 * temporary relation used in this session, a modifiable copy of its
+	 * session-local values.
 	 */
-	Assert(!RelationIsGlobalTemp(rel) ||
-		   !RELKIND_HAS_STORAGE(rel->rd_rel->relkind));
-
-	/* Get a modifiable copy of the relation's pg_class row. */
 	pg_class = table_open(RelationRelationId, RowExclusiveLock);
 
 	tuple = SearchSysCacheLockedCopy1(RELOID, ObjectIdGetDatum(reloid));
@@ -4040,19 +4063,38 @@ SetRelationTableSpace(Relation rel,
 	otid = tuple->t_self;
 	rd_rel = (Form_pg_class) GETSTRUCT(tuple);
 
-	/* Update the pg_class row. */
-	rd_rel->reltablespace = (newTableSpaceId == MyDatabaseTableSpace) ?
-		InvalidOid : newTableSpaceId;
+	if (RelationIsGlobalTemp(rel) &&
+		GetGlobalTempRelationInfo(reloid) != NULL)
+		gtr_info = GetGlobalTempRelationInfoForUpdate(reloid);
+	else
+		gtr_info = NULL;
+
+	/*
+	 * Update the pg_class row.  For a global temporary relation, the new
+	 * tablespace is set both in pg_class and locally, so that the change
+	 * applies to this session and to all future sessions, but the new
+	 * relfilenumber (if any) is only set locally.  Other sessions currently
+	 * using the relation keep their storage in the old tablespace, until they
+	 * discard it.
+	 */
+	SetEffective_reltablespace(rd_rel, gtr_info,
+							   newTableSpaceId == MyDatabaseTableSpace ?
+							   InvalidOid : newTableSpaceId);
 	if (RelFileNumberIsValid(newRelFilenumber))
-		rd_rel->relfilenode = newRelFilenumber;
+		SetEffective_relfilenode(rd_rel, gtr_info, newRelFilenumber);
 	CatalogTupleUpdate(pg_class, &otid, tuple);
 	UnlockTuple(pg_class, &otid, InplaceUpdateTupleLock);
 
 	/*
 	 * Record dependency on tablespace.  This is only required for relations
-	 * that have no physical storage.
+	 * that have no physical storage, and for global temporary relations,
+	 * whose storage provides no protection, since it goes away at the end of
+	 * each session (see heap_create()).  A session that is still using the
+	 * relation's storage in the old tablespace will still prevent it from
+	 * being dropped, since that tablespace's directory isn't empty.
 	 */
-	if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
+	if (!RELKIND_HAS_STORAGE(rel->rd_rel->relkind) ||
+		RelationIsGlobalTemp(rel))
 		changeDependencyOnTablespace(RelationRelationId, reloid,
 									 rd_rel->reltablespace);
 
@@ -18284,17 +18326,6 @@ ATPrepSetTableSpace(AlteredTableInfo *tab, Relation rel, const char *tablespacen
 {
 	Oid			tablespaceId;
 
-	/*
-	 * Moving the storage of a global temporary relation to a different
-	 * tablespace is not supported yet.
-	 */
-	if (RelationIsGlobalTemp(rel) &&
-		RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot change tablespace of global temporary relation \"%s\"",
-					   RelationGetRelationName(rel)));
-
 	/* Check that the tablespace exists */
 	tablespaceId = get_tablespace_oid(tablespacename, false);
 
@@ -18756,14 +18787,6 @@ AlterTableMoveAll(AlterTableMoveAllStmt *stmt)
 			isAnyTempNamespace(relForm->relnamespace) ||
 			IsToastNamespace(relForm->relnamespace) ||
 			IsConflictLogTableNamespace(relForm->relnamespace))
-			continue;
-
-		/*
-		 * Skip global temporary relations with storage; moving them is not
-		 * supported yet.
-		 */
-		if (relForm->relpersistence == RELPERSISTENCE_GLOBAL_TEMP &&
-			RELKIND_HAS_STORAGE(relForm->relkind))
 			continue;
 
 		/* Only move the object type requested */

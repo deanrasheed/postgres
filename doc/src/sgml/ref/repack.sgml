@@ -165,8 +165,16 @@ REPACK [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] USING
   </para>
 
   <para>
-   <command>REPACK</command> is not currently supported for global temporary
-   tables.  When processing all tables, global temporary tables are skipped.
+   <command>REPACK</command> of a global temporary table only rewrites the
+   current session's data in the table, leaving the data of other sessions
+   untouched.  So rather than an <literal>ACCESS EXCLUSIVE</literal> lock, it
+   only acquires a <literal>SHARE UPDATE EXCLUSIVE</literal> lock on the
+   table, which does not block other sessions reading or writing the table,
+   but does block schema changes, <command>VACUUM</command>, and
+   <command>REPACK</command> in other sessions.  When processing all tables,
+   global temporary tables that have no data in the current session are
+   skipped.  The <literal>CONCURRENTLY</literal> option is not supported for
+   global temporary tables.
   </para>
 
   <para>

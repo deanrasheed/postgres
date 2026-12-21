@@ -894,25 +894,112 @@ ALTER TABLE gtt2 SET UNLOGGED; -- fail
 SELECT * FROM gtt2;
 DROP TABLE gtt2;
 
--- Changing tablespace is not supported yet, except for relations without
--- storage
+-- Changing tablespace moves this session's storage, and sets the tablespace
+-- in pg_class, which future sessions use.  Other sessions using the table
+-- keep their storage in the old tablespace (see global-temp-rewrite.spec).
+CREATE FUNCTION gtt_tablespaces(tbl regclass)
+RETURNS TABLE (rel text, global_tablespace name, local_tablespace name)
+LANGUAGE sql AS
+$$
+  SELECT CASE WHEN c.oid = t.reltoastrelid THEN 'toast'
+              WHEN c.relnamespace = 'pg_toast'::regnamespace THEN 'toast index'
+              ELSE c.relname::text END,
+         coalesce(gs.spcname, 'pg_default'),
+         CASE WHEN l.relfilenode IS NOT NULL
+              THEN coalesce(ls.spcname, 'pg_default') END
+    FROM pg_class t
+         JOIN pg_class c
+           ON c.oid IN (t.oid, t.reltoastrelid) OR
+              c.oid IN (SELECT indexrelid FROM pg_index
+                         WHERE indrelid IN (t.oid, t.reltoastrelid))
+         LEFT JOIN pg_tablespace gs ON gs.oid = c.reltablespace
+         LEFT JOIN LATERAL pg_global_temp_relation_info(c.oid) l ON true
+         LEFT JOIN pg_tablespace ls ON ls.oid = l.reltablespace
+   WHERE t.oid = tbl
+   ORDER BY 1
+$$;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text, c text);
+CREATE INDEX gtt1_b_idx ON gtt1 (b);
+INSERT INTO gtt1
+  SELECT x, 'Row ' || x,
+         (SELECT string_agg(md5(x || '-' || y), '') FROM generate_series(1, 200) y)
+    FROM generate_series(1, 5) x;
+SELECT relfilenode AS old_relfilenode
+  FROM pg_global_temp_relation_info('gtt1') \gset
+ALTER TABLE gtt1 SET TABLESPACE regress_global_temp_tblspc;
+SELECT * FROM gtt_tablespaces('gtt1');
+SELECT relfilenode <> :old_relfilenode AS new_relfilenode
+  FROM pg_global_temp_relation_info('gtt1');
+SELECT pg_relation_filepath('gtt1') ~ '^pg_tblspc/\d+/PG_[^/]+/\d+/t\d+_\d+$' AS local_path;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+SELECT a, b, length(c) FROM gtt1 ORDER BY a;
+-- Rolled back with the (sub)transaction
+BEGIN;
+ALTER INDEX gtt1_pkey SET TABLESPACE regress_global_temp_tblspc;
+SAVEPOINT sp;
+ALTER INDEX gtt1_b_idx SET TABLESPACE regress_global_temp_tblspc;
+SELECT * FROM gtt_tablespaces('gtt1');
+ROLLBACK TO sp;
+SELECT * FROM gtt_tablespaces('gtt1');
+ROLLBACK;
+SELECT * FROM gtt_tablespaces('gtt1');
+-- REINDEX can move the indexes
+REINDEX (TABLESPACE regress_global_temp_tblspc) TABLE gtt1;
+SELECT * FROM gtt_tablespaces('gtt1');
+REINDEX (TABLESPACE pg_default) INDEX gtt1_b_idx;
+SELECT * FROM gtt_tablespaces('gtt1');
+-- The table and indexes still work
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT a FROM gtt1 WHERE b = 'Row 3';
+SELECT a FROM gtt1 WHERE b = 'Row 3';
+RESET enable_seqscan;
+INSERT INTO gtt1 VALUES (1, 'Dup', 'Dup'); -- fail
+-- A new session uses the new tablespace from pg_class
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt_tablespaces('gtt1');
+INSERT INTO gtt1 VALUES (1, 'Row 1', 'Row 1');
+SELECT * FROM gtt_tablespaces('gtt1');
+-- Moving the table to the same tablespace again does nothing
+SELECT relfilenode AS old_relfilenode
+  FROM pg_global_temp_relation_info('gtt1') \gset
+ALTER TABLE gtt1 SET TABLESPACE regress_global_temp_tblspc;
+SELECT relfilenode = :old_relfilenode AS same_relfilenode
+  FROM pg_global_temp_relation_info('gtt1');
+ALTER TABLE gtt1 SET TABLESPACE pg_default;
+ALTER INDEX gtt1_pkey SET TABLESPACE pg_default;
+SELECT * FROM gtt_tablespaces('gtt1');
+SELECT * FROM gtt1;
+DROP TABLE gtt1;
+
+-- Partitioned tables and indexes have no storage, so only pg_class changes
 CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
+INSERT INTO gtt1 VALUES (1);
 ALTER TABLE gtt1 SET TABLESPACE regress_global_temp_tblspc;
 ALTER INDEX gtt1_pkey SET TABLESPACE regress_global_temp_tblspc;
-ALTER TABLE gtt1_p1 SET TABLESPACE regress_global_temp_tblspc; -- fail
-ALTER INDEX gtt1_p1_pkey SET TABLESPACE regress_global_temp_tblspc; -- fail
-REINDEX (TABLESPACE regress_global_temp_tblspc) TABLE gtt1_p1; -- fail
-REINDEX (TABLESPACE regress_global_temp_tblspc) INDEX gtt1_p1_pkey; -- fail
-INSERT INTO gtt1 VALUES (1);
-REINDEX (TABLESPACE regress_global_temp_tblspc) SCHEMA global_temp_tests; -- skipped
+SELECT * FROM gtt_tablespaces('gtt1');
+SELECT * FROM gtt_tablespaces('gtt1_p1');
+-- New partitions use the parent's tablespace
+CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES IN (2);
+SELECT * FROM gtt_tablespaces('gtt1_p2');
+DROP TABLE gtt1_p2;
+
+-- REINDEX SCHEMA and ALTER TABLE ALL IN TABLESPACE also move global
+-- temporary relations with storage
+REINDEX (TABLESPACE regress_global_temp_tblspc) SCHEMA global_temp_tests;
+SELECT * FROM gtt_tablespaces('gtt1_p1');
 CREATE TABLE perm1 (a int);
 ALTER TABLE ALL IN TABLESPACE pg_default OWNED BY regress_global_temp_user
-  SET TABLESPACE regress_global_temp_tblspc; -- skips gtt1_p1
+  SET TABLESPACE regress_global_temp_tblspc;
+SELECT * FROM gtt_tablespaces('gtt1_p1');
 SELECT relname, reltablespace <> 0 AS moved FROM pg_class
  WHERE relname IN ('gtt1', 'gtt1_pkey', 'gtt1_p1', 'gtt1_p1_pkey', 'perm1')
  ORDER BY 1;
+SELECT * FROM gtt1;
 DROP TABLE gtt1, perm1;
+DROP FUNCTION gtt_tablespaces(regclass);
 
 -- Global temporary tables can be created in other tablespaces, which then
 -- cannot be dropped while the table exists, even if no session has storage
@@ -1109,20 +1196,125 @@ SELECT c.relname, i.indisvalid, i.indisready, i.indcheckxmin
  WHERE c.relname ~ '^gtt1';
 
 DROP TABLE gtt1;
-DROP VIEW gtt_locks;
 
 --
--- Commands not supported for global temporary tables
+-- REPACK, CLUSTER, and VACUUM FULL
 --
-CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
-INSERT INTO gtt1 VALUES (1);
-REPACK gtt1; -- fail
-CLUSTER gtt1 USING gtt1_pkey; -- fail
-VACUUM FULL gtt1; -- skipped with a warning
-VACUUM (FULL, ANALYZE) gtt1; -- skips the VACUUM FULL, but analyzes
-SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
+
+-- Rewriting a global temporary table gives the table, its indexes, and its
+-- TOAST table new session-local storage, taking only ShareUpdateExclusiveLock
+-- on the table and its TOAST table, and RowExclusiveLock on the indexes
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text, c text);
+CREATE INDEX gtt1_b_idx ON gtt1 (b);
+INSERT INTO gtt1
+  SELECT x, 'Row ' || x,
+         (SELECT string_agg(md5(x || '-' || y), '') FROM generate_series(1, 200) y)
+    FROM generate_series(1, 10) x;
+DELETE FROM gtt1 WHERE a > 5;
+SELECT pg_relation_filenode('gtt1') AS old_relfilenode \gset
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+SELECT initialized, has_data, relfilenode
+  FROM gtt_state((SELECT reltoastrelid FROM pg_class
+                   WHERE oid = 'gtt1'::regclass)::regclass);
+BEGIN;
+REPACK gtt1;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+COMMIT;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+SELECT initialized, has_data, relfilenode
+  FROM gtt_state((SELECT reltoastrelid FROM pg_class
+                   WHERE oid = 'gtt1'::regclass)::regclass);
+SELECT * FROM gtt_stats('gtt1');
+SELECT a, b, length(c) FROM gtt1 ORDER BY a;
+RESET ROLE;
+SELECT * FROM frozen_xids_check();
+SET ROLE regress_global_temp_user;
+-- The indexes still work
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT a FROM gtt1 WHERE b = 'Row 3';
+SELECT a FROM gtt1 WHERE b = 'Row 3';
+RESET enable_seqscan;
+INSERT INTO gtt1 VALUES (1, 'Dup', 'Dup'); -- fail
+
+-- VACUUM FULL and CLUSTER work the same way.  CLUSTER marks the index as
+-- clustered in pg_index, for all sessions.
+VACUUM FULL gtt1;
+VACUUM (FULL, ANALYZE) gtt1;
+SELECT * FROM gtt_stats('gtt1');
+BEGIN;
+CLUSTER gtt1 USING gtt1_b_idx;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+COMMIT;
+SELECT indexrelid::regclass, indisclustered FROM pg_index
+ WHERE indrelid = 'gtt1'::regclass ORDER BY 1;
+REPACK gtt1 USING INDEX;
+CLUSTER gtt1;
+SELECT a, b, length(c) FROM gtt1 ORDER BY a;
+
+-- Rewrites are rolled back with the (sub)transaction that did them
+SELECT relfilenode AS old_relfilenode
+  FROM pg_global_temp_relation_info('gtt1') \gset
+BEGIN;
+REPACK gtt1;
+SELECT relfilenode <> :old_relfilenode AS new_relfilenode
+  FROM pg_global_temp_relation_info('gtt1');
+ROLLBACK;
+SELECT relfilenode = :old_relfilenode AS old_relfilenode
+  FROM pg_global_temp_relation_info('gtt1');
+BEGIN;
+SAVEPOINT sp;
+CLUSTER gtt1;
+INSERT INTO gtt1 VALUES (6, 'Row 6', 'Row 6');
+ROLLBACK TO sp;
+REPACK gtt1;
+INSERT INTO gtt1 VALUES (7, 'Row 7', 'Row 7');
+COMMIT;
+SELECT a, b, length(c) FROM gtt1 ORDER BY a;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+
+-- Rewriting doesn't change pg_class or pg_index, and doesn't clear missing
+-- attribute values from pg_attribute, since other sessions may still have
+-- rows that need them
+ALTER TABLE gtt1 ADD COLUMN d int DEFAULT 42;
+VACUUM FULL gtt1;
+SELECT attname, atthasmissing FROM pg_attribute
+ WHERE attrelid = 'gtt1'::regclass AND attnum > 0 ORDER BY attnum;
+SELECT a, b, d FROM gtt1 ORDER BY a;
+SELECT c.relname, c.relfilenode = t.relfilenode AS default_relfilenode,
+       c.relpages, c.reltuples, c.relfrozenxid = 0 AS no_global_frozenxid
+  FROM pg_class c, pg_global_temp_relation_info(c.oid) t
+ WHERE c.relname ~ '^gtt1' ORDER BY 1;
+SELECT c.relname, i.indisvalid, i.indisready, i.indcheckxmin
+  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+ WHERE c.relname ~ '^gtt1' ORDER BY 1;
+DROP TABLE gtt1;
+
+-- The TOAST table is kept, even if it is no longer needed, since other
+-- sessions may still be using it
+CREATE GLOBAL TEMP TABLE gtt1 (a int, b text);
+INSERT INTO gtt1 VALUES (1, repeat('x', 5000));
+ALTER TABLE gtt1 DROP COLUMN b;
+SELECT reltoastrelid AS old_reltoastrelid FROM pg_class
+ WHERE oid = 'gtt1'::regclass \gset
+VACUUM FULL gtt1;
+SELECT reltoastrelid = :old_reltoastrelid AS same_toast FROM pg_class
+ WHERE oid = 'gtt1'::regclass;
 SELECT * FROM gtt1;
 DROP TABLE gtt1;
+
+-- Partitioned tables: each partition is rewritten in its own transaction
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES IN (2);
+INSERT INTO gtt1 VALUES (1, 'p1'), (2, 'p2');
+REPACK gtt1;
+CLUSTER gtt1 USING gtt1_pkey;
+VACUUM FULL gtt1;
+SELECT * FROM gtt_state('gtt1_p1', 'gtt1_p1_pkey', 'gtt1_p2', 'gtt1_p2_pkey');
+SELECT * FROM gtt1 ORDER BY a;
+DROP TABLE gtt1;
+
+DROP VIEW gtt_locks;
 
 -- Autovacuum ignores global temporary tables
 CREATE GLOBAL TEMP TABLE gtt1 (a int);
