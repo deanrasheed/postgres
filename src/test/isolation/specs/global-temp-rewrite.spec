@@ -1,16 +1,21 @@
-# Test rewriting global temporary tables (REPACK, CLUSTER, VACUUM FULL, and
-# SET TABLESPACE) while other sessions are using them
+# Test rewriting global temporary tables (REPACK, CLUSTER, VACUUM FULL, SET
+# TABLESPACE, and ALTER TABLE) while other sessions are using them
 #
 # A rewrite only replaces the rewriting session's storage, so other sessions
 # keep their own data.  REPACK, CLUSTER, and VACUUM FULL only take
 # ShareUpdateExclusiveLock on a global temporary table, so they don't block,
 # or get blocked by, other sessions reading and writing the table, but they
 # do conflict with VACUUM, another rewrite, and DDL.
+#
+# ALTER TABLE commands that rewrite the table change its definition for all
+# sessions, so they are only allowed if no other session has data in the
+# table.
 
 setup
 {
   CREATE GLOBAL TEMP TABLE gtt (key int PRIMARY KEY, val text);
   CREATE INDEX gtt_val_idx ON gtt (val);
+  CREATE ACCESS METHOD gtt_heap2 TYPE TABLE HANDLER heap_tableam_handler;
 
   -- This session's global temporary relations
   CREATE VIEW gtt_used AS
@@ -37,6 +42,7 @@ teardown
 {
   DROP VIEW gtt_used, gtt_tablespaces;
   DROP TABLE gtt;
+  DROP ACCESS METHOD gtt_heap2;
 }
 
 session s1
@@ -58,6 +64,17 @@ step tsdef1
 }
 step dropts1 { DROP TABLESPACE regress_gtt_tblspc; }
 step where1 { SELECT * FROM gtt_tablespaces ORDER BY 1; }
+step alter1
+{
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+}
+step setam1 { ALTER TABLE gtt SET ACCESS METHOD gtt_heap2; }
+step altts1
+{
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    SET TABLESPACE regress_gtt_tblspc;
+}
 step pmk1
 {
   CREATE GLOBAL TEMP TABLE gttp (a int, b varchar(10)) PARTITION BY LIST (a);
@@ -89,6 +106,14 @@ step cat1
 step pdrop1 { DROP TABLE gttp; }
 step ndrop1 { DROP TABLE gttn; }
 step disc1 { DISCARD GLOBAL TEMP; }
+step def1
+{
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+}
 
 session s2
 step b2 { BEGIN; }
@@ -104,6 +129,8 @@ step clusall2 { CLUSTER; }
 step used2 { SELECT * FROM gtt_used ORDER BY rel; }
 step disc2 { DISCARD GLOBAL TEMP; }
 step where2 { SELECT * FROM gtt_tablespaces ORDER BY 1; }
+step del2 { DELETE FROM gtt; }
+step sel2x { SELECT key, pg_typeof(key), val, extra FROM gtt ORDER BY key; }
 step popen2 { SELECT * FROM gttp; }
 step pmk2
 {
@@ -112,6 +139,7 @@ step pmk2
 step nins2 { INSERT INTO gttn VALUES (1, 'x'), (2, 'y'); }
 step ntoast2 { ALTER TABLE gttn ADD COLUMN c text; }
 step ntype2 { ALTER TABLE gttn ALTER COLUMN b TYPE varchar(20); }
+step nrew2 { ALTER TABLE gttn ALTER COLUMN a TYPE bigint; }
 step nsel2
 {
   SET LOCAL enable_seqscan = off;
@@ -164,3 +192,27 @@ permutation mkts1 nmk1 disc1 nins2 nts1 ntoast2 cat1 b2 nsel2 c2 ndrop1
             used2 dropts1
 permutation mkts1 nmk1 disc1 nins2 nts1 ntype2 cat1 b2 nsel2 c2 ndrop1
             used2 dropts1
+
+# A rewriting ALTER TABLE fails if another session has data in the table
+permutation ins1 ins2 alter1 setam1 def1 sel1 sel2
+permutation ins1 ins2 del2 alter1 setam1 def1 sel1 sel2
+permutation ins1 b2 ins2 alter1 c2 def1 sel1 sel2
+
+# It succeeds if other sessions have no data in the table, including when they
+# have empty storage for it (which isn't rewritten), and those sessions then
+# use the new definition
+permutation ins1 ins2 del2 vac2 alter1 setam1 def1 sel1 ins2b sel2x
+permutation ins1 ins2 disc2 alter1 setam1 def1 sel1 ins2b sel2x
+
+# A session that has only read the table blocks the ALTER TABLE until its
+# transaction ends, but doesn't make it fail
+permutation ins1 b2 sel2 alter1 c2 def1 sel1 ins2b sel2x
+
+# A rewriting ALTER TABLE that also changes the tablespace sets it in pg_class
+# too, so sessions that start using the table later use the new tablespace
+permutation mkts1 ins1 altts1 where1 ins2 where2 sel2 tsdef1 where1 disc2 dropts1
+
+# Without that, the tablespace in pg_class is unchanged, even if this session's
+# storage is still in the old tablespace
+permutation mkts1 nmk1 disc1 nins2 nts1 nrew2 cat1 b2 nsel2 c2 ndrop1 used2
+            dropts1
