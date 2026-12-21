@@ -28,7 +28,7 @@ sub check_orphan_relfilenodes
 	my $filepaths_referenced = $node->safe_psql(
 		'postgres', "
 	   SELECT pg_relation_filepath(oid) FROM pg_class
-	   WHERE reltablespace = 0 AND relpersistence <> 't' AND
+	   WHERE reltablespace = 0 AND relpersistence NOT IN ('t', 'g') AND
 	   pg_relation_filepath(oid) IS NOT NULL;");
 	is_deeply(
 		[
@@ -392,7 +392,8 @@ wal_skip_threshold = 0
 		"wal_level = $wal_level, no orphan relfilenode remains");
 
 	# Move the table back, this time with a populated visibility map.
-	$node->safe_psql('postgres', q{
+	$node->safe_psql(
+		'postgres', q{
 		CREATE EXTENSION pg_visibility;
 		VACUUM (FREEZE) moved;
 		ALTER TABLE moved SET TABLESPACE pg_default;

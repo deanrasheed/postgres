@@ -132,7 +132,10 @@ SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt2', 'gtt6');
 \c
 SET search_path = global_temp_tests;
 SET ROLE regress_global_temp_user;
-SELECT * FROM pg_global_temp_relations();
+-- (Here and below, ignore the global temporary system catalogs, which are
+-- initialized in any session that looks up statistics for a global
+-- temporary relation)
+SELECT * FROM pg_global_temp_relations() WHERE oid >= 16384;
  oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
 -----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
 (0 rows)
@@ -933,7 +936,7 @@ SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
 (2 rows)
 
 ROLLBACK;
-SELECT * FROM pg_global_temp_relations();
+SELECT * FROM pg_global_temp_relations() WHERE oid >= 16384;
  oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
 -----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
 (0 rows)
@@ -943,7 +946,7 @@ SAVEPOINT sp;
 CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
 INSERT INTO gtt1 VALUES (1);
 ROLLBACK TO sp;
-SELECT * FROM pg_global_temp_relations();
+SELECT * FROM pg_global_temp_relations() WHERE oid >= 16384;
  oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
 -----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
 (0 rows)
@@ -969,7 +972,7 @@ SELECT * FROM gtt1;
 -- DROP rolled back keeps the data
 BEGIN;
 DROP TABLE gtt1;
-SELECT count(*) FROM pg_global_temp_relations();
+SELECT count(*) FROM pg_global_temp_relations() WHERE oid >= 16384;
  count 
 -------
      0
@@ -1003,7 +1006,7 @@ SAVEPOINT sp;
 DROP TABLE gtt1;
 RELEASE sp;
 COMMIT;
-SELECT * FROM pg_global_temp_relations();
+SELECT * FROM pg_global_temp_relations() WHERE oid >= 16384;
  oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
 -----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
 (0 rows)
@@ -1023,7 +1026,7 @@ SELECT * FROM gtt1;
 
 DROP TABLE gtt1;
 COMMIT;
-SELECT * FROM pg_global_temp_relations();
+SELECT * FROM pg_global_temp_relations() WHERE oid >= 16384;
  oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
 -----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
 (0 rows)
@@ -1034,7 +1037,7 @@ CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
 INSERT INTO gtt1 VALUES (1);
 BEGIN;
 DROP TABLE gtt1;
-SELECT * FROM pg_global_temp_relations();
+SELECT * FROM pg_global_temp_relations() WHERE oid >= 16384;
  oid | relfilenode | reltablespace | relpages | reltuples | relallvisible | relallfrozen | relfrozenxid | relminmxid | has_data 
 -----+-------------+---------------+----------+-----------+---------------+--------------+--------------+------------+----------
 (0 rows)
@@ -1542,22 +1545,20 @@ SELECT a FROM gtt2 WHERE d ~= point(100, 100);
  100
 (1 row)
 
-EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE a % 10 = 3 AND a > 980 ORDER BY a;
+EXPLAIN (COSTS OFF) SELECT a FROM gtt2 WHERE a % 10 = 3 AND a > 500 ORDER BY a;
                 QUERY PLAN                
 ------------------------------------------
  Sort
    Sort Key: a
    ->  Index Scan using gtt2_expr on gtt2
          Index Cond: ((a % 10) = 3)
-         Filter: (a > 980)
-(5 rows)
+(4 rows)
 
-SELECT a FROM gtt2 WHERE a % 10 = 3 AND a > 980 ORDER BY a;
-  a  
------
- 983
- 993
-(2 rows)
+SELECT count(*), min(a), max(a) FROM gtt2 WHERE a % 10 = 3 AND a > 500;
+ count | min | max 
+-------+-----+-----
+    50 | 503 | 993
+(1 row)
 
 RESET enable_seqscan;
 RESET enable_bitmapscan;
@@ -4116,46 +4117,6 @@ SELECT reltuples FROM pg_global_temp_relation_info('gtt1'); -- transactional
 (1 row)
 
 DROP TABLE gtt1;
--- Column and extended stats are not supported yet: ANALYZE skips them, and
--- they cannot be set manually
-CREATE GLOBAL TEMP TABLE gtt1 (a int, b int, c int);
-INSERT INTO gtt1
-  SELECT x, floor(sqrt(x)), floor(sqrt(x)) + 100 FROM generate_series(36, 99) x;
-CREATE STATISTICS gtt1_stats ON b, c FROM gtt1;
-ANALYZE gtt1;
-SELECT count(*) FROM pg_stats
- WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1';
- count 
--------
-     0
-(1 row)
-
-SELECT count(*) FROM pg_stats_ext
- WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1';
- count 
--------
-     0
-(1 row)
-
-SELECT reltuples FROM pg_global_temp_relation_info('gtt1');
- reltuples 
------------
-        64
-(1 row)
-
-SELECT pg_restore_attribute_stats(
-  'schemaname', 'global_temp_tests',
-  'relname', 'gtt1',
-  'attname', 'a',
-  'inherited', false,
-  'null_frac', 0.5::real); -- fail
-ERROR:  cannot modify column or extended statistics of global temporary relation "gtt1"
-SELECT pg_clear_attribute_stats('global_temp_tests', 'gtt1', 'a', false); -- fail
-ERROR:  cannot modify column or extended statistics of global temporary relation "gtt1"
-SELECT pg_clear_extended_stats('global_temp_tests', 'gtt1',
-                               'global_temp_tests', 'gtt1_stats', false); -- fail
-ERROR:  cannot modify column or extended statistics of global temporary relation "gtt1"
-DROP TABLE gtt1;
 -- ANALYZE of a permanent table does not sample global temporary children
 CREATE TABLE perm_parent (a int);
 CREATE GLOBAL TEMP TABLE gtt1 () INHERITS (perm_parent);
@@ -5402,6 +5363,548 @@ SELECT tableoid::regclass, * FROM gtt2 ORDER BY a;
 (4 rows)
 
 DROP TABLE gtt1, gtt2;
+--
+-- Column and extended statistics
+--
+-- These are stored in the global temporary catalogs pg_global_temp_statistic
+-- and pg_global_temp_statistic_ext_data, so they are session-local.  Like
+-- pg_statistic and pg_statistic_ext_data, ordinary users can't read them.
+SELECT relname, relkind, relpersistence FROM pg_class
+ WHERE relname LIKE 'pg_global_temp_statistic%' ORDER BY 1;
+                      relname                       | relkind | relpersistence 
+----------------------------------------------------+---------+----------------
+ pg_global_temp_statistic                           | r       | g
+ pg_global_temp_statistic_ext_data                  | r       | g
+ pg_global_temp_statistic_ext_data_stxoid_inh_index | i       | g
+ pg_global_temp_statistic_relid_att_inh_index       | i       | g
+(4 rows)
+
+SELECT has_table_privilege('pg_global_temp_statistic', 'SELECT'),
+       has_table_privilege('pg_global_temp_statistic_ext_data', 'SELECT');
+ has_table_privilege | has_table_privilege 
+---------------------+---------------------
+ f                   | f
+(1 row)
+
+-- Number of rows for a table in pg_stats, pg_stats_ext, and
+-- pg_stats_ext_exprs (ignoring rows with no data in the latter)
+CREATE FUNCTION gtt_stats_count(tbl text,
+                                OUT stats int, OUT stats_ext int,
+                                OUT stats_ext_exprs int)
+LANGUAGE sql AS
+$$
+  SELECT (SELECT count(*) FROM pg_stats
+           WHERE schemaname = 'global_temp_tests' AND tablename = tbl),
+         (SELECT count(*) FROM pg_stats_ext
+           WHERE schemaname = 'global_temp_tests' AND tablename = tbl),
+         (SELECT count(*) FROM pg_stats_ext_exprs
+           WHERE schemaname = 'global_temp_tests' AND tablename = tbl
+             AND n_distinct IS NOT NULL)
+$$;
+CREATE GLOBAL TEMP TABLE gtt1 (a int, b int, c int);
+CREATE INDEX gtt1_expr_idx ON gtt1 ((a % 10));
+CREATE STATISTICS gtt1_stats (ndistinct, dependencies, mcv) ON b, c FROM gtt1;
+CREATE STATISTICS gtt1_expr_stats ON (a % 5), b FROM gtt1;
+INSERT INTO gtt1 SELECT x, x % 10, x % 10 FROM generate_series(1, 1000) x;
+ANALYZE gtt1;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     3 |         2 |               1
+(1 row)
+
+SELECT * FROM gtt_stats_count('gtt1_expr_idx');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     1 |         0 |               0
+(1 row)
+
+SELECT attname, n_distinct, most_common_vals FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname | n_distinct |   most_common_vals    
+---------+------------+-----------------------
+ a       |         -1 | 
+ b       |         10 | {0,1,2,3,4,5,6,7,8,9}
+ c       |         10 | {0,1,2,3,4,5,6,7,8,9}
+(3 rows)
+
+SELECT statistics_name, n_distinct, dependencies FROM pg_stats_ext
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ statistics_name |                 n_distinct                 |                                                     dependencies                                                     
+-----------------+--------------------------------------------+----------------------------------------------------------------------------------------------------------------------
+ gtt1_expr_stats | [{"attributes": [2, -1], "ndistinct": 10}] | [{"attributes": [2], "dependency": -1, "degree": 1.000000}]
+ gtt1_stats      | [{"attributes": [2, 3], "ndistinct": 10}]  | [{"attributes": [2], "dependency": 3, "degree": 1.000000}, {"attributes": [3], "dependency": 2, "degree": 1.000000}]
+(2 rows)
+
+SELECT statistics_name, expr, n_distinct FROM pg_stats_ext_exprs
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1';
+ statistics_name |  expr   | n_distinct 
+-----------------+---------+------------
+ gtt1_expr_stats | (a % 5) |          5
+(1 row)
+
+-- The planner uses them
+SELECT row_estimate('SELECT * FROM gtt1 WHERE b = 1'); -- column MCVs
+ row_estimate 
+--------------
+          100
+(1 row)
+
+SELECT row_estimate('SELECT * FROM gtt1 WHERE b = 1 AND c = 1'); -- extended
+ row_estimate 
+--------------
+          100
+(1 row)
+
+SELECT row_estimate('SELECT DISTINCT b, c FROM gtt1'); -- ndistinct
+ row_estimate 
+--------------
+           10
+(1 row)
+
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a % 10 = 1'); -- index
+ row_estimate 
+--------------
+          100
+(1 row)
+
+SELECT row_estimate('SELECT DISTINCT a % 5 FROM gtt1'); -- expression
+ row_estimate 
+--------------
+            5
+(1 row)
+
+-- Nothing is stored in pg_statistic or pg_statistic_ext_data
+RESET ROLE;
+SELECT starelid::regclass, count(*) FROM pg_global_temp_statistic
+ GROUP BY 1 ORDER BY 1;
+   starelid    | count 
+---------------+-------
+ gtt1          |     3
+ gtt1_expr_idx |     1
+(2 rows)
+
+SELECT stxname, stxdinherit
+  FROM pg_global_temp_statistic_ext_data JOIN pg_statistic_ext ON oid = stxoid
+ ORDER BY 1;
+     stxname     | stxdinherit 
+-----------------+-------------
+ gtt1_expr_stats | f
+ gtt1_stats      | f
+(2 rows)
+
+SELECT count(*) FROM pg_statistic
+ WHERE starelid IN ('gtt1'::regclass, 'gtt1_expr_idx'::regclass);
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM pg_statistic_ext_data
+ WHERE stxoid IN (SELECT oid FROM pg_statistic_ext
+                   WHERE stxrelid = 'gtt1'::regclass);
+ count 
+-------
+     0
+(1 row)
+
+-- pg_global_temp_statistic itself can't be analyzed (silently skipped)
+ANALYZE pg_global_temp_statistic;
+SET ROLE regress_global_temp_user;
+-- A new session has no statistics, until it analyzes the table.  Using the
+-- table doesn't cause the global temporary catalogs to be initialized.
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+INSERT INTO gtt1 SELECT x, x % 4, x % 4 FROM generate_series(1, 1000) x;
+SELECT count(*) FROM gtt1 WHERE b = 1 AND c = 1;
+ count 
+-------
+   250
+(1 row)
+
+SELECT count(*) FROM gtt1 x JOIN gtt1 y USING (a) GROUP BY x.b + 1 ORDER BY 1;
+ count 
+-------
+   250
+   250
+   250
+   250
+(4 rows)
+
+SELECT count(*) FROM pg_global_temp_relations() WHERE oid < 16384;
+ count 
+-------
+     0
+(1 row)
+
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     0 |         0 |               0
+(1 row)
+
+ANALYZE gtt1;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     3 |         2 |               1
+(1 row)
+
+SELECT attname, n_distinct FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname | n_distinct 
+---------+------------
+ a       |         -1
+ b       |          4
+ c       |          4
+(3 rows)
+
+SELECT row_estimate('SELECT * FROM gtt1 WHERE b = 1');
+ row_estimate 
+--------------
+          250
+(1 row)
+
+-- ANALYZE is transactional
+TRUNCATE gtt1;
+INSERT INTO gtt1 SELECT x, x % 20, x % 20 FROM generate_series(1, 1000) x;
+BEGIN;
+ANALYZE gtt1;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE b = 1');
+ row_estimate 
+--------------
+           50
+(1 row)
+
+ROLLBACK;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE b = 1');
+ row_estimate 
+--------------
+          250
+(1 row)
+
+BEGIN;
+SAVEPOINT sp;
+ANALYZE gtt1;
+ROLLBACK TO sp;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE b = 1');
+ row_estimate 
+--------------
+          250
+(1 row)
+
+ANALYZE gtt1;
+COMMIT;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE b = 1');
+ row_estimate 
+--------------
+           50
+(1 row)
+
+-- Statistics on an index expression
+CREATE GLOBAL TEMP TABLE gtt2 (a int);
+CREATE INDEX gtt2_brin ON gtt2 USING brin ((a / 100)) WITH (pages_per_range = 1);
+CREATE INDEX gtt2_btree ON gtt2 ((a % 10));
+INSERT INTO gtt2 SELECT x FROM generate_series(1, 10000) x;
+ANALYZE gtt2;
+SELECT tablename, attname, n_distinct FROM pg_stats
+ WHERE tablename LIKE 'gtt2_%' ORDER BY 1;
+ tablename  | attname | n_distinct 
+------------+---------+------------
+ gtt2_brin  | a_100   |        101
+ gtt2_btree | a_10    |         10
+(2 rows)
+
+SELECT row_estimate('SELECT * FROM gtt2 WHERE a % 10 = 1');
+ row_estimate 
+--------------
+         1000
+(1 row)
+
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT count(*) FROM gtt2 WHERE a / 100 = 5;
+                 QUERY PLAN                 
+--------------------------------------------
+ Aggregate
+   ->  Bitmap Heap Scan on gtt2
+         Recheck Cond: ((a / 100) = 5)
+         ->  Bitmap Index Scan on gtt2_brin
+               Index Cond: ((a / 100) = 5)
+(5 rows)
+
+SELECT count(*) FROM gtt2 WHERE a / 100 = 5;
+ count 
+-------
+   100
+(1 row)
+
+RESET enable_seqscan;
+DROP TABLE gtt2;
+-- Setting and clearing statistics manually
+SELECT pg_restore_attribute_stats(
+  'schemaname', 'global_temp_tests',
+  'relname', 'gtt1',
+  'attname', 'a',
+  'inherited', false,
+  'null_frac', 0.5::real);
+ pg_restore_attribute_stats 
+----------------------------
+ t
+(1 row)
+
+SELECT null_frac FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1'
+   AND attname = 'a';
+ null_frac 
+-----------
+       0.5
+(1 row)
+
+SELECT pg_clear_attribute_stats('global_temp_tests', 'gtt1', 'a', false);
+ pg_clear_attribute_stats 
+--------------------------
+ 
+(1 row)
+
+SELECT pg_restore_extended_stats(
+  'schemaname', 'global_temp_tests',
+  'relname', 'gtt1',
+  'statistics_schemaname', 'global_temp_tests',
+  'statistics_name', 'gtt1_stats',
+  'inherited', false,
+  'n_distinct', '[{"attributes" : [2,3], "ndistinct" : 4}]'::pg_ndistinct);
+ pg_restore_extended_stats 
+---------------------------
+ t
+(1 row)
+
+SELECT statistics_name, n_distinct FROM pg_stats_ext
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ statistics_name |                 n_distinct                 
+-----------------+--------------------------------------------
+ gtt1_expr_stats | [{"attributes": [2, -1], "ndistinct": 20}]
+ gtt1_stats      | [{"attributes": [2, 3], "ndistinct": 4}]
+(2 rows)
+
+SELECT pg_clear_extended_stats('global_temp_tests', 'gtt1',
+                               'global_temp_tests', 'gtt1_stats', false);
+ pg_clear_extended_stats 
+-------------------------
+ 
+(1 row)
+
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     2 |         1 |               1
+(1 row)
+
+-- Changing a column's type, dropping a column or statistics object, and
+-- dropping the table remove this session's statistics
+ANALYZE gtt1;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     3 |         2 |               1
+(1 row)
+
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN b TYPE text;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname 
+---------
+ a
+ c
+(2 rows)
+
+ROLLBACK;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname 
+---------
+ a
+ b
+ c
+(3 rows)
+
+ALTER TABLE gtt1 ALTER COLUMN b TYPE text;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname 
+---------
+ a
+ c
+(2 rows)
+
+ALTER TABLE gtt1 DROP COLUMN c;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname 
+---------
+ a
+(1 row)
+
+ANALYZE gtt1;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     2 |         1 |               1
+(1 row)
+
+DROP STATISTICS gtt1_expr_stats;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     2 |         0 |               0
+(1 row)
+
+CREATE TEMP TABLE oids AS SELECT 'gtt1'::regclass::oid AS oid;
+DROP TABLE gtt1;
+RESET ROLE;
+SELECT count(*) FROM pg_global_temp_statistic WHERE starelid IN (SELECT oid FROM oids);
+ count 
+-------
+     0
+(1 row)
+
+SELECT count(*) FROM pg_global_temp_statistic_ext_data;
+ count 
+-------
+     0
+(1 row)
+
+SET ROLE regress_global_temp_user;
+DROP TABLE oids;
+-- Statistics survive ON COMMIT DELETE ROWS
+CREATE GLOBAL TEMP TABLE gtt1 (a int) ON COMMIT DELETE ROWS;
+BEGIN;
+INSERT INTO gtt1 SELECT x % 10 FROM generate_series(1, 1000) x;
+ANALYZE gtt1;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a = 1');
+ row_estimate 
+--------------
+          100
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt1;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     1 |         0 |               0
+(1 row)
+
+DROP TABLE gtt1;
+-- Inheritance and partitioning: parents have their own statistics,
+-- including the data of all their children in this session
+CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY RANGE (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES FROM (0) TO (100);
+CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES FROM (100) TO (200);
+CREATE GLOBAL TEMP TABLE gtt2 (a int);
+CREATE GLOBAL TEMP TABLE gtt2_c1 () INHERITS (gtt2);
+INSERT INTO gtt1 SELECT x FROM generate_series(0, 149) x;
+INSERT INTO gtt2 SELECT x FROM generate_series(0, 49) x;
+INSERT INTO gtt2_c1 SELECT x FROM generate_series(50, 99) x;
+ANALYZE gtt1, gtt2, gtt2_c1;
+SELECT tablename, inherited, n_distinct FROM pg_stats
+ WHERE schemaname = 'global_temp_tests'
+   AND tablename IN ('gtt1', 'gtt1_p1', 'gtt1_p2', 'gtt2', 'gtt2_c1')
+ ORDER BY 1, 2;
+ tablename | inherited | n_distinct 
+-----------+-----------+------------
+ gtt1      | t         |         -1
+ gtt1_p1   | f         |         -1
+ gtt1_p2   | f         |         -1
+ gtt2      | f         |         -1
+ gtt2      | t         |         -1
+ gtt2_c1   | f         |         -1
+(6 rows)
+
+DROP TABLE gtt1, gtt2 CASCADE;
+NOTICE:  drop cascades to table gtt2_c1
+-- DISCARD removes all statistics (transactionally)
+CREATE GLOBAL TEMP TABLE gtt1 (a int);
+CREATE STATISTICS gtt1_stats ON a, (a % 2) FROM gtt1;
+INSERT INTO gtt1 SELECT x % 10 FROM generate_series(1, 1000) x;
+ANALYZE gtt1;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     1 |         1 |               1
+(1 row)
+
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a = 1');
+ row_estimate 
+--------------
+          100
+(1 row)
+
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     0 |         0 |               0
+(1 row)
+
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a = 1');
+ row_estimate 
+--------------
+            1
+(1 row)
+
+ROLLBACK;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     1 |         1 |               1
+(1 row)
+
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a = 1');
+ row_estimate 
+--------------
+          100
+(1 row)
+
+BEGIN;
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a = 1');
+ row_estimate 
+--------------
+            1
+(1 row)
+
+ROLLBACK TO sp;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a = 1');
+ row_estimate 
+--------------
+          100
+(1 row)
+
+COMMIT;
+DISCARD GLOBAL TEMP;
+SELECT * FROM gtt_stats_count('gtt1');
+ stats | stats_ext | stats_ext_exprs 
+-------+-----------+-----------------
+     0 |         0 |               0
+(1 row)
+
+INSERT INTO gtt1 SELECT x % 10 FROM generate_series(1, 1000) x;
+SELECT row_estimate('SELECT * FROM gtt1 WHERE a = 1');
+ row_estimate 
+--------------
+           13
+(1 row)
+
+DROP TABLE gtt1;
+DROP FUNCTION gtt_stats_count(text);
 --
 -- Clean up
 --

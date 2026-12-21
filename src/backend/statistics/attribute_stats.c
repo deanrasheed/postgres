@@ -19,8 +19,10 @@
 
 #include "access/heapam.h"
 #include "access/relation.h"
+#include "catalog/global_temp.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/pg_global_temp_statistic.h"
 #include "catalog/pg_operator.h"
 #include "nodes/makefuncs.h"
 #include "statistics/statistics.h"
@@ -158,7 +160,6 @@ attribute_statistics_update(FunctionCallInfo fcinfo)
 	reloid = RangeVarGetRelidExtended(makeRangeVar(nspname, relname, -1),
 									  ShareUpdateExclusiveLock, 0,
 									  RangeVarCallbackForStats, &locked_table);
-	stats_reject_global_temp(reloid);
 
 	/* user can specify either attname or attnum, but not both */
 	if (!PG_ARGISNULL(ATTNAME_ARG))
@@ -219,6 +220,7 @@ attribute_statistics_update_internal(Oid reloid,
 									 bool inherited, FunctionCallInfo fcinfo)
 {
 	Relation	starel;
+	SysCacheIdentifier cacheId;
 	Relation	targetrel;
 	HeapTuple	statup;
 
@@ -363,9 +365,9 @@ attribute_statistics_update_internal(Oid reloid,
 
 	fmgr_info(F_ARRAY_IN, &array_in_fn);
 
-	starel = table_open(StatisticRelationId, RowExclusiveLock);
+	starel = open_pg_statistic(reloid, true, &cacheId);
 
-	statup = SearchSysCache3(STATRELATTINH, ObjectIdGetDatum(reloid), Int16GetDatum(attnum), BoolGetDatum(inherited));
+	statup = SearchSysCache3(cacheId, ObjectIdGetDatum(reloid), Int16GetDatum(attnum), BoolGetDatum(inherited));
 
 	/* initialize from existing tuple if exists */
 	if (HeapTupleIsValid(statup))
@@ -615,12 +617,17 @@ upsert_pg_statistic(Relation starel, HeapTuple oldtup,
 static bool
 delete_pg_statistic(Oid reloid, AttrNumber attnum, bool stainherit)
 {
-	Relation	sd = table_open(StatisticRelationId, RowExclusiveLock);
+	Relation	sd;
 	HeapTuple	oldtup;
 	bool		result = false;
+	SysCacheIdentifier cacheId;
+
+	sd = open_pg_statistic(reloid, false, &cacheId);
+	if (sd == NULL)
+		return false;
 
 	/* Is there already a pg_statistic tuple for this attribute? */
-	oldtup = SearchSysCache3(STATRELATTINH,
+	oldtup = SearchSysCache3(cacheId,
 							 ObjectIdGetDatum(reloid),
 							 Int16GetDatum(attnum),
 							 BoolGetDatum(stainherit));
@@ -670,7 +677,6 @@ pg_clear_attribute_stats(PG_FUNCTION_ARGS)
 	reloid = RangeVarGetRelidExtended(makeRangeVar(nspname, relname, -1),
 									  ShareUpdateExclusiveLock, 0,
 									  RangeVarCallbackForStats, &locked_table);
-	stats_reject_global_temp(reloid);
 
 	attname = TextDatumGetCString(PG_GETARG_DATUM(C_ATTNAME_ARG));
 	attnum = get_attnum(reloid, attname);

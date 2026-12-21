@@ -2804,7 +2804,71 @@ pg_stats| SELECT n.nspname AS schemaname,
             WHEN (s.stakind5 = 7) THEN s.stavalues5
             ELSE NULL::anyarray
         END AS range_bounds_histogram
-   FROM (((pg_statistic s
+   FROM (((( SELECT pg_statistic.starelid,
+            pg_statistic.staattnum,
+            pg_statistic.stainherit,
+            pg_statistic.stanullfrac,
+            pg_statistic.stawidth,
+            pg_statistic.stadistinct,
+            pg_statistic.stakind1,
+            pg_statistic.stakind2,
+            pg_statistic.stakind3,
+            pg_statistic.stakind4,
+            pg_statistic.stakind5,
+            pg_statistic.staop1,
+            pg_statistic.staop2,
+            pg_statistic.staop3,
+            pg_statistic.staop4,
+            pg_statistic.staop5,
+            pg_statistic.stacoll1,
+            pg_statistic.stacoll2,
+            pg_statistic.stacoll3,
+            pg_statistic.stacoll4,
+            pg_statistic.stacoll5,
+            pg_statistic.stanumbers1,
+            pg_statistic.stanumbers2,
+            pg_statistic.stanumbers3,
+            pg_statistic.stanumbers4,
+            pg_statistic.stanumbers5,
+            pg_statistic.stavalues1,
+            pg_statistic.stavalues2,
+            pg_statistic.stavalues3,
+            pg_statistic.stavalues4,
+            pg_statistic.stavalues5
+           FROM pg_statistic
+        UNION ALL
+         SELECT pg_global_temp_statistic.starelid,
+            pg_global_temp_statistic.staattnum,
+            pg_global_temp_statistic.stainherit,
+            pg_global_temp_statistic.stanullfrac,
+            pg_global_temp_statistic.stawidth,
+            pg_global_temp_statistic.stadistinct,
+            pg_global_temp_statistic.stakind1,
+            pg_global_temp_statistic.stakind2,
+            pg_global_temp_statistic.stakind3,
+            pg_global_temp_statistic.stakind4,
+            pg_global_temp_statistic.stakind5,
+            pg_global_temp_statistic.staop1,
+            pg_global_temp_statistic.staop2,
+            pg_global_temp_statistic.staop3,
+            pg_global_temp_statistic.staop4,
+            pg_global_temp_statistic.staop5,
+            pg_global_temp_statistic.stacoll1,
+            pg_global_temp_statistic.stacoll2,
+            pg_global_temp_statistic.stacoll3,
+            pg_global_temp_statistic.stacoll4,
+            pg_global_temp_statistic.stacoll5,
+            pg_global_temp_statistic.stanumbers1,
+            pg_global_temp_statistic.stanumbers2,
+            pg_global_temp_statistic.stanumbers3,
+            pg_global_temp_statistic.stanumbers4,
+            pg_global_temp_statistic.stanumbers5,
+            pg_global_temp_statistic.stavalues1,
+            pg_global_temp_statistic.stavalues2,
+            pg_global_temp_statistic.stavalues3,
+            pg_global_temp_statistic.stavalues4,
+            pg_global_temp_statistic.stavalues5
+           FROM pg_global_temp_statistic) s
      JOIN pg_class c ON ((c.oid = s.starelid)))
      JOIN pg_attribute a ON (((c.oid = a.attrelid) AND (a.attnum = s.staattnum))))
      LEFT JOIN pg_namespace n ON ((n.oid = c.relnamespace)))
@@ -2830,7 +2894,21 @@ pg_stats_ext| SELECT cn.nspname AS schemaname,
     m.most_common_base_freqs
    FROM (((((pg_statistic_ext s
      JOIN pg_class c ON ((c.oid = s.stxrelid)))
-     JOIN pg_statistic_ext_data sd ON ((s.oid = sd.stxoid)))
+     JOIN ( SELECT pg_statistic_ext_data.stxoid,
+            pg_statistic_ext_data.stxdinherit,
+            pg_statistic_ext_data.stxdndistinct,
+            pg_statistic_ext_data.stxddependencies,
+            pg_statistic_ext_data.stxdmcv,
+            pg_statistic_ext_data.stxdexpr
+           FROM pg_statistic_ext_data
+        UNION ALL
+         SELECT pg_global_temp_statistic_ext_data.stxoid,
+            pg_global_temp_statistic_ext_data.stxdinherit,
+            pg_global_temp_statistic_ext_data.stxdndistinct,
+            pg_global_temp_statistic_ext_data.stxddependencies,
+            pg_global_temp_statistic_ext_data.stxdmcv,
+            pg_global_temp_statistic_ext_data.stxdexpr
+           FROM pg_global_temp_statistic_ext_data) sd ON ((s.oid = sd.stxoid)))
      LEFT JOIN pg_namespace cn ON ((cn.oid = c.relnamespace)))
      LEFT JOIN pg_namespace sn ON ((sn.oid = s.stxnamespace)))
      LEFT JOIN LATERAL ( SELECT array_agg(pg_mcv_list_items."values") AS most_common_vals,
@@ -2933,7 +3011,21 @@ pg_stats_ext_exprs| SELECT cn.nspname AS schemaname,
         END AS range_bounds_histogram
    FROM (((((pg_statistic_ext s
      JOIN pg_class c ON ((c.oid = s.stxrelid)))
-     LEFT JOIN pg_statistic_ext_data sd ON ((s.oid = sd.stxoid)))
+     LEFT JOIN ( SELECT pg_statistic_ext_data.stxoid,
+            pg_statistic_ext_data.stxdinherit,
+            pg_statistic_ext_data.stxdndistinct,
+            pg_statistic_ext_data.stxddependencies,
+            pg_statistic_ext_data.stxdmcv,
+            pg_statistic_ext_data.stxdexpr
+           FROM pg_statistic_ext_data
+        UNION ALL
+         SELECT pg_global_temp_statistic_ext_data.stxoid,
+            pg_global_temp_statistic_ext_data.stxdinherit,
+            pg_global_temp_statistic_ext_data.stxdndistinct,
+            pg_global_temp_statistic_ext_data.stxddependencies,
+            pg_global_temp_statistic_ext_data.stxdmcv,
+            pg_global_temp_statistic_ext_data.stxdexpr
+           FROM pg_global_temp_statistic_ext_data) sd ON ((s.oid = sd.stxoid)))
      LEFT JOIN pg_namespace cn ON ((cn.oid = c.relnamespace)))
      LEFT JOIN pg_namespace sn ON ((sn.oid = s.stxnamespace)))
      JOIN LATERAL ( SELECT unnest(pg_get_statisticsobjdef_expressions(s.oid)) AS expr,

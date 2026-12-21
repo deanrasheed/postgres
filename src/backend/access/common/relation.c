@@ -22,6 +22,7 @@
 
 #include "access/relation.h"
 #include "access/xact.h"
+#include "catalog/catalog.h"
 #include "catalog/namespace.h"
 #include "pgstat.h"
 #include "storage/lmgr.h"
@@ -69,8 +70,13 @@ relation_open(Oid relationId, LOCKMODE lockmode)
 		   IsBootstrapProcessingMode() ||
 		   CheckRelationLockedByMe(r, AccessShareLock, true));
 
-	/* Make note that we've accessed a temporary relation */
-	if (RelationUsesLocalBuffers(r))
+	/*
+	 * Make note that we've accessed a temporary relation.  Merely reading a
+	 * global temporary system catalog (or one of its indexes or its TOAST
+	 * table) doesn't count.
+	 */
+	if (RelationUsesLocalBuffers(r) &&
+		!(lockmode <= AccessShareLock && IsCatalogRelation(r)))
 		MyXactFlags |= XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
 
 	pgstat_init_relation(r);
@@ -119,8 +125,13 @@ try_relation_open(Oid relationId, LOCKMODE lockmode)
 	Assert(lockmode != NoLock ||
 		   CheckRelationLockedByMe(r, AccessShareLock, true));
 
-	/* Make note that we've accessed a temporary relation */
-	if (RelationUsesLocalBuffers(r))
+	/*
+	 * Make note that we've accessed a temporary relation.  Merely reading a
+	 * global temporary system catalog (or one of its indexes or its TOAST
+	 * table) doesn't count.
+	 */
+	if (RelationUsesLocalBuffers(r) &&
+		!(lockmode <= AccessShareLock && IsCatalogRelation(r)))
 		MyXactFlags |= XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
 
 	pgstat_init_relation(r);

@@ -28,6 +28,8 @@
 #include "catalog/pg_collation.h"
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_global_temp_statistic.h"
+#include "catalog/pg_global_temp_statistic_ext_data.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
@@ -3502,6 +3504,76 @@ getSubscriptingRoutines(Oid typid, Oid *typelemp)
 /*				---------- STATISTICS CACHE ----------					 */
 
 /*
+ * get_column_stats_tuple
+ *
+ *	  Look up the statistics tuple for a column of a relation.  For a global
+ *	  temporary relation, this is this session's tuple from
+ *	  pg_global_temp_statistic, provided that this session's statistics for
+ *	  the relation are still valid (see GlobalTempRelationStatsAreValid()).
+ *	  For any other relation, it is the tuple from pg_statistic.  These have
+ *	  identical columns, so callers need not care which it is.
+ *
+ *	  Returns NULL if there is no (usable) statistics tuple.  Otherwise, the
+ *	  result should be released with ReleaseSysCache().
+ */
+HeapTuple
+get_column_stats_tuple(Oid relid, AttrNumber attnum, bool inh)
+{
+	if (rel_is_global_temp(relid))
+	{
+		/*
+		 * If this session has never used pg_global_temp_statistic, there is
+		 * nothing to find, and looking would needlessly create local storage
+		 * for it.
+		 */
+		if (GetGlobalTempRelationInfo(GlobalTempStatisticRelationId) == NULL)
+			return NULL;
+
+		if (!GlobalTempRelationStatsAreValid(relid))
+			return NULL;
+
+		return SearchSysCache3(GLOBALTEMPSTATRELATTINH,
+							   ObjectIdGetDatum(relid),
+							   Int16GetDatum(attnum),
+							   BoolGetDatum(inh));
+	}
+
+	return SearchSysCache3(STATRELATTINH,
+						   ObjectIdGetDatum(relid),
+						   Int16GetDatum(attnum),
+						   BoolGetDatum(inh));
+}
+
+/*
+ * get_ext_stats_data_tuple
+ *
+ *	  Look up the data tuple for an extended statistics object on a relation.
+ *	  For a global temporary relation, this is this session's tuple from
+ *	  pg_global_temp_statistic_ext_data, otherwise it is the tuple from
+ *	  pg_statistic_ext_data.  These have identical columns.
+ *
+ *	  Returns NULL if there is no such tuple.  Otherwise, the result should be
+ *	  released with ReleaseSysCache().
+ */
+HeapTuple
+get_ext_stats_data_tuple(Oid relid, Oid stxoid, bool inh)
+{
+	SysCacheIdentifier cacheId = STATEXTDATASTXOID;
+
+	if (rel_is_global_temp(relid))
+	{
+		/* As above, there is nothing to find if we have never used it */
+		if (GetGlobalTempRelationInfo(GlobalTempStatisticExtDataRelationId) == NULL)
+			return NULL;
+		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
+	}
+
+	return SearchSysCache2(cacheId,
+						   ObjectIdGetDatum(stxoid),
+						   BoolGetDatum(inh));
+}
+
+/*
  * get_attavgwidth
  *
  *	  Given the table and attribute number of a column, get the average
@@ -3526,10 +3598,7 @@ get_attavgwidth(Oid relid, AttrNumber attnum)
 		if (stawidth > 0)
 			return stawidth;
 	}
-	tp = SearchSysCache3(STATRELATTINH,
-						 ObjectIdGetDatum(relid),
-						 Int16GetDatum(attnum),
-						 BoolGetDatum(false));
+	tp = get_column_stats_tuple(relid, attnum, false);
 	if (HeapTupleIsValid(tp))
 	{
 		stawidth = ((Form_pg_statistic) GETSTRUCT(tp))->stawidth;
