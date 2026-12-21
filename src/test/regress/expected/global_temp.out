@@ -2272,26 +2272,11 @@ SELECT * FROM gtt_state('gtt2');
  gtt2 | t           | t        | default
 (1 row)
 
--- Commands that rewrite the table are not supported yet
-ALTER TABLE gtt2 ALTER COLUMN a TYPE numeric; -- fail
-ERROR:  cannot rewrite global temporary table "gtt2"
-DETAIL:  ALTER TABLE commands that require a table rewrite are not yet supported for global temporary tables.
-ALTER TABLE gtt2 ADD COLUMN e float8 DEFAULT random(); -- fail
-ERROR:  cannot rewrite global temporary table "gtt2"
-DETAIL:  ALTER TABLE commands that require a table rewrite are not yet supported for global temporary tables.
-ALTER TABLE gtt2 ALTER COLUMN b TYPE varchar(5); -- fail
-ERROR:  cannot rewrite global temporary table "gtt2"
-DETAIL:  ALTER TABLE commands that require a table rewrite are not yet supported for global temporary tables.
+-- Changing the logged status is not allowed
 ALTER TABLE gtt2 SET LOGGED; -- fail
 ERROR:  cannot change logged status of table "gtt2" because it is temporary
 ALTER TABLE gtt2 SET UNLOGGED; -- fail
 ERROR:  cannot change logged status of table "gtt2" because it is temporary
-SELECT * FROM gtt2;
- a | b | d  
----+---+----
- 1 | x | 42
-(1 row)
-
 DROP TABLE gtt2;
 -- Changing a column's type without rewriting the table recreates its indexes,
 -- reusing their existing storage
@@ -2456,6 +2441,301 @@ SELECT * FROM gtt1_check();
 ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
 DROP TABLE gtt1;
 DROP FUNCTION gtt1_check;
+-- Commands that rewrite the table are allowed if no other session has data
+-- in it (see global-temp-rewrite.spec).  They give the table, its indexes,
+-- and its TOAST table new session-local storage, without changing pg_class.
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text, c text);
+CREATE INDEX gtt1_b_idx ON gtt1 (b);
+INSERT INTO gtt1
+  SELECT x, 'Row ' || x,
+         (SELECT string_agg(md5(x || '-' || y), '') FROM generate_series(1, 200) y)
+    FROM generate_series(1, 5) x;
+SELECT string_agg(c.relfilenode::text, ',' ORDER BY c.oid) AS old_relfilenodes
+  FROM pg_class c JOIN pg_class t ON c.oid IN (t.oid, t.reltoastrelid)
+ WHERE t.oid = 'gtt1'::regclass \gset
+ALTER TABLE gtt1 ADD COLUMN d float8 DEFAULT random() * 0 + 42;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE bigint;
+ALTER TABLE gtt1 ADD COLUMN e int GENERATED ALWAYS AS (a * 10) STORED;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey', 'gtt1_b_idx');
+    rel     | initialized | has_data | relfilenode 
+------------+-------------+----------+-------------
+ gtt1       | t           | t        | new
+ gtt1_pkey  | t           | t        | new
+ gtt1_b_idx | t           | t        | new
+(3 rows)
+
+SELECT initialized, has_data, relfilenode
+  FROM gtt_state((SELECT reltoastrelid FROM pg_class
+                   WHERE oid = 'gtt1'::regclass)::regclass);
+ initialized | has_data | relfilenode 
+-------------+----------+-------------
+ t           | t        | new
+(1 row)
+
+SELECT string_agg(c.relfilenode::text, ',' ORDER BY c.oid) AS new_relfilenodes
+  FROM pg_class c JOIN pg_class t ON c.oid IN (t.oid, t.reltoastrelid)
+ WHERE t.oid = 'gtt1'::regclass \gset
+SELECT :'old_relfilenodes' = :'new_relfilenodes' AS same_pg_class_relfilenodes;
+ same_pg_class_relfilenodes 
+----------------------------
+ t
+(1 row)
+
+SELECT a, pg_typeof(a), b, length(c), d, e FROM gtt1 ORDER BY a;
+ a | pg_typeof |   b   | length | d  | e  
+---+-----------+-------+--------+----+----
+ 1 | bigint    | Row 1 |   6400 | 42 | 10
+ 2 | bigint    | Row 2 |   6400 | 42 | 20
+ 3 | bigint    | Row 3 |   6400 | 42 | 30
+ 4 | bigint    | Row 4 |   6400 | 42 | 40
+ 5 | bigint    | Row 5 |   6400 | 42 | 50
+(5 rows)
+
+RESET ROLE;
+SELECT * FROM frozen_xids_check();
+ xid_diff | mxid_diff 
+----------+-----------
+        0 |         0
+(1 row)
+
+SET ROLE regress_global_temp_user;
+-- The indexes still work
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT a FROM gtt1 WHERE b = 'Row 3';
+             QUERY PLAN              
+-------------------------------------
+ Index Scan using gtt1_b_idx on gtt1
+   Index Cond: (b = 'Row 3'::text)
+(2 rows)
+
+SELECT a FROM gtt1 WHERE b = 'Row 3';
+ a 
+---
+ 3
+(1 row)
+
+RESET enable_seqscan;
+INSERT INTO gtt1 VALUES (1, 'Dup', 'Dup'); -- fail
+ERROR:  duplicate key value violates unique constraint "gtt1_pkey"
+DETAIL:  Key (a)=(1) already exists.
+-- The rewrite checks this session's data
+ALTER TABLE gtt1 ALTER COLUMN b TYPE varchar(4); -- fail
+ERROR:  value too long for type character varying(4)
+ALTER TABLE gtt1 ADD COLUMN f int DEFAULT random() * 0 + 1 CHECK (f > a); -- fail
+ERROR:  check constraint "gtt1_check" of relation "gtt1" is violated by some row
+DELETE FROM gtt1 WHERE a > 1;
+ALTER TABLE gtt1 ADD COLUMN f int DEFAULT random() * 0 + 2 CHECK (f > a);
+SELECT a, b, length(c), d, e, f FROM gtt1 ORDER BY a;
+ a |   b   | length | d  | e  | f 
+---+-------+--------+----+----+---
+ 1 | Row 1 |   6400 | 42 | 10 | 2
+(1 row)
+
+DROP TABLE gtt1;
+-- Rewrites are rolled back with the (sub)transaction that did them
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+INSERT INTO gtt1 VALUES (1, 'Row 1'), (2, 'Row 2');
+SELECT relfilenode AS old_relfilenode
+  FROM pg_global_temp_relation_info('gtt1') \gset
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE numeric;
+SELECT relfilenode <> :old_relfilenode AS new_relfilenode
+  FROM pg_global_temp_relation_info('gtt1');
+ new_relfilenode 
+-----------------
+ t
+(1 row)
+
+ROLLBACK;
+SELECT relfilenode = :old_relfilenode AS old_relfilenode
+  FROM pg_global_temp_relation_info('gtt1');
+ old_relfilenode 
+-----------------
+ t
+(1 row)
+
+SELECT a, pg_typeof(a), b FROM gtt1 ORDER BY a;
+ a | pg_typeof |   b   
+---+-----------+-------
+ 1 | integer   | Row 1
+ 2 | integer   | Row 2
+(2 rows)
+
+BEGIN;
+SAVEPOINT sp;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE numeric;
+INSERT INTO gtt1 VALUES (3.5, 'Row 3.5');
+ROLLBACK TO sp;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE bigint;
+INSERT INTO gtt1 VALUES (3, 'Row 3');
+COMMIT;
+SELECT a, pg_typeof(a), b FROM gtt1 ORDER BY a;
+ a | pg_typeof |   b   
+---+-----------+-------
+ 1 | bigint    | Row 1
+ 2 | bigint    | Row 2
+ 3 | bigint    | Row 3
+(3 rows)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | new
+ gtt1_pkey | t           | t        | new
+(2 rows)
+
+DROP TABLE gtt1;
+-- A rewrite that needs a TOAST table creates one, and a rewrite of a table
+-- whose TOAST table hasn't been used in this session initializes it
+CREATE FUNCTION gtt_toastable(x int) RETURNS text
+LANGUAGE sql AS
+$$ SELECT string_agg(md5(x || '-' || y), '') FROM generate_series(1, 200) y $$;
+CREATE GLOBAL TEMP TABLE gtt1 (a int, b int);
+INSERT INTO gtt1 VALUES (1, 1), (2, 2);
+SELECT reltoastrelid = 0 AS no_toast FROM pg_class WHERE oid = 'gtt1'::regclass;
+ no_toast 
+----------
+ t
+(1 row)
+
+ALTER TABLE gtt1 ALTER COLUMN b TYPE text USING gtt_toastable(b);
+SELECT initialized, has_data, relfilenode
+  FROM gtt_state((SELECT reltoastrelid FROM pg_class
+                   WHERE oid = 'gtt1'::regclass)::regclass);
+ initialized | has_data | relfilenode 
+-------------+----------+-------------
+ t           | t        | new
+(1 row)
+
+SELECT a, length(b) FROM gtt1 ORDER BY a;
+ a | length 
+---+--------
+ 1 |   6400
+ 2 |   6400
+(2 rows)
+
+DISCARD GLOBAL TEMP;
+INSERT INTO gtt1 VALUES (1, 'Row 1'), (2, 'Row 2');
+SELECT initialized
+  FROM gtt_state((SELECT reltoastrelid FROM pg_class
+                   WHERE oid = 'gtt1'::regclass)::regclass);
+ initialized 
+-------------
+ f
+(1 row)
+
+ALTER TABLE gtt1 ALTER COLUMN a TYPE bigint;
+SELECT initialized, has_data, relfilenode
+  FROM gtt_state((SELECT reltoastrelid FROM pg_class
+                   WHERE oid = 'gtt1'::regclass)::regclass);
+ initialized | has_data | relfilenode 
+-------------+----------+-------------
+ t           | f        | new
+(1 row)
+
+SELECT * FROM gtt1 ORDER BY a;
+ a |   b   
+---+-------
+ 1 | Row 1
+ 2 | Row 2
+(2 rows)
+
+DROP TABLE gtt1;
+DROP FUNCTION gtt_toastable(int);
+-- SET ACCESS METHOD changes pg_class, for all sessions
+RESET ROLE;
+CREATE ACCESS METHOD regress_gtt_heap2 TYPE TABLE HANDLER heap_tableam_handler;
+SET ROLE regress_global_temp_user;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+INSERT INTO gtt1 VALUES (1, repeat('x', 5000)), (2, 'Row 2');
+BEGIN;
+ALTER TABLE gtt1 SET ACCESS METHOD regress_gtt_heap2;
+SELECT CASE WHEN c.relkind = 't' THEN 'toast' ELSE c.relname END, a.amname
+  FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+ WHERE c.oid IN ('gtt1'::regclass,
+                 (SELECT reltoastrelid FROM pg_class
+                   WHERE oid = 'gtt1'::regclass)) ORDER BY 1;
+ relname |      amname       
+---------+-------------------
+ gtt1    | regress_gtt_heap2
+ toast   | regress_gtt_heap2
+(2 rows)
+
+ROLLBACK;
+SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+ WHERE c.oid = 'gtt1'::regclass;
+ amname 
+--------
+ heap
+(1 row)
+
+ALTER TABLE gtt1 SET ACCESS METHOD regress_gtt_heap2;
+SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+ WHERE c.oid = 'gtt1'::regclass;
+      amname       
+-------------------
+ regress_gtt_heap2
+(1 row)
+
+SELECT pg_describe_object(refclassid, refobjid, refobjsubid)
+  FROM pg_depend
+ WHERE classid = 'pg_class'::regclass AND objid = 'gtt1'::regclass AND
+       refclassid = 'pg_am'::regclass;
+       pg_describe_object        
+---------------------------------
+ access method regress_gtt_heap2
+(1 row)
+
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+    rel    | initialized | has_data | relfilenode 
+-----------+-------------+----------+-------------
+ gtt1      | t           | t        | new
+ gtt1_pkey | t           | t        | new
+(2 rows)
+
+SELECT a, length(b) FROM gtt1 ORDER BY a;
+ a | length 
+---+--------
+ 1 |   5000
+ 2 |      5
+(2 rows)
+
+INSERT INTO gtt1 VALUES (3, 'Row 3');
+SELECT a, length(b) FROM gtt1 ORDER BY a;
+ a | length 
+---+--------
+ 1 |   5000
+ 2 |      5
+ 3 |      5
+(3 rows)
+
+DROP TABLE gtt1;
+RESET ROLE;
+DROP ACCESS METHOD regress_gtt_heap2;
+SET ROLE regress_global_temp_user;
+-- Partitioned tables: each partition is rewritten
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES IN (2);
+INSERT INTO gtt1 VALUES (1, 'p1'), (2, 'p2');
+ALTER TABLE gtt1 ALTER COLUMN b TYPE varchar(10);
+SELECT * FROM gtt_state('gtt1_p1', 'gtt1_p1_pkey', 'gtt1_p2', 'gtt1_p2_pkey');
+     rel      | initialized | has_data | relfilenode 
+--------------+-------------+----------+-------------
+ gtt1_p1      | t           | t        | new
+ gtt1_p1_pkey | t           | t        | new
+ gtt1_p2      | t           | t        | new
+ gtt1_p2_pkey | t           | t        | new
+(4 rows)
+
+SELECT a, b, pg_typeof(b) FROM gtt1 ORDER BY a;
+ a | b  |     pg_typeof     
+---+----+-------------------
+ 1 | p1 | character varying
+ 2 | p2 | character varying
+(2 rows)
+
+DROP TABLE gtt1;
 -- Changing tablespace moves this session's storage, and sets the tablespace
 -- in pg_class, which future sessions use.  Other sessions using the table
 -- keep their storage in the old tablespace (see global-temp-rewrite.spec).
@@ -2733,6 +3013,68 @@ SELECT * FROM gtt1;
 (1 row)
 
 DROP TABLE gtt1, perm1;
+-- A rewriting ALTER TABLE can change the tablespace too.  As with SET
+-- TABLESPACE on its own, it is set in pg_class, as well as locally.
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+INSERT INTO gtt1 VALUES (1, repeat('x', 5000)), (2, 'Row 2');
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE bigint,
+  SET TABLESPACE regress_global_temp_tblspc;
+SELECT * FROM gtt_tablespaces('gtt1');
+     rel     |     global_tablespace      |      local_tablespace      
+-------------+----------------------------+----------------------------
+ gtt1        | regress_global_temp_tblspc | regress_global_temp_tblspc
+ gtt1_pkey   | pg_default                 | pg_default
+ toast       | regress_global_temp_tblspc | regress_global_temp_tblspc
+ toast index | regress_global_temp_tblspc | regress_global_temp_tblspc
+(4 rows)
+
+ROLLBACK;
+SELECT * FROM gtt_tablespaces('gtt1');
+     rel     | global_tablespace | local_tablespace 
+-------------+-------------------+------------------
+ gtt1        | pg_default        | pg_default
+ gtt1_pkey   | pg_default        | pg_default
+ toast       | pg_default        | pg_default
+ toast index | pg_default        | pg_default
+(4 rows)
+
+ALTER TABLE gtt1 ALTER COLUMN a TYPE bigint,
+  SET TABLESPACE regress_global_temp_tblspc;
+SELECT * FROM gtt_tablespaces('gtt1');
+     rel     |     global_tablespace      |      local_tablespace      
+-------------+----------------------------+----------------------------
+ gtt1        | regress_global_temp_tblspc | regress_global_temp_tblspc
+ gtt1_pkey   | pg_default                 | pg_default
+ toast       | regress_global_temp_tblspc | regress_global_temp_tblspc
+ toast index | regress_global_temp_tblspc | regress_global_temp_tblspc
+(4 rows)
+
+SELECT a, length(b) FROM gtt1 ORDER BY a;
+ a | length 
+---+--------
+ 1 |   5000
+ 2 |      5
+(2 rows)
+
+ALTER TABLE gtt1 ALTER COLUMN a TYPE int, SET TABLESPACE pg_default;
+SELECT * FROM gtt_tablespaces('gtt1');
+     rel     | global_tablespace | local_tablespace 
+-------------+-------------------+------------------
+ gtt1        | pg_default        | pg_default
+ gtt1_pkey   | pg_default        | pg_default
+ toast       | pg_default        | pg_default
+ toast index | pg_default        | pg_default
+(4 rows)
+
+SELECT a, length(b) FROM gtt1 ORDER BY a;
+ a | length 
+---+--------
+ 1 |   5000
+ 2 |      5
+(2 rows)
+
+DROP TABLE gtt1;
 DROP FUNCTION gtt_tablespaces(regclass);
 -- Global temporary tables can be created in other tablespaces, which then
 -- cannot be dropped while the table exists, even if no session has storage

@@ -2152,7 +2152,9 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
         rows, such as adding a <literal>CHECK</literal>, <literal>NOT
         NULL</literal>, <literal>PRIMARY KEY</literal>,
         <literal>UNIQUE</literal>, or <literal>FOREIGN KEY</literal>
-        constraint, fail if any other session has data in the table.
+        constraint, or that need to rewrite the table, such as changing a
+        column's data type or the table's access method, fail if any other
+        session has data in the table.
         Likewise, <xref linkend="sql-alterdomain"/> fails if a constraint
         being added or validated would need to check data in a global
         temporary table in another session.
@@ -2187,9 +2189,7 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
 
     <para>
      The following are not yet supported for global temporary tables:
-     <command>ALTER TABLE</command> forms that rewrite the table (such as
-     changing a column's data type), identity and serial columns, and
-     global temporary sequences.  <xref linkend="sql-analyze"/> collects
+     identity and serial columns, and global temporary sequences.  <xref linkend="sql-analyze"/> collects
      only table-level statistics (the row count and number of pages) for
      global temporary tables, not per-column or extended statistics.
     </para>
