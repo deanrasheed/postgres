@@ -23453,13 +23453,11 @@ ATExecAttachPartitionIdx(List **wqueue, Relation parentIdx, RangeVar *name)
 
 		validatePartitionedIndex(parentIdx, parentTbl);
 	}
-	else if (!parentIdx->rd_index->indisvalid ||
-			 !get_index_catalog_isvalid(RelationGetRelid(parentIdx)))
+	else if (!parentIdx->rd_index->indisvalid)
 	{
 		/*
-		 * The index is attached, but the parent is still invalid (in pg_index
-		 * or, for a global temporary index, in this session); see if it can
-		 * be validated now.
+		 * The index is attached, but the parent is still invalid; see if it
+		 * can be validated now.
 		 */
 		validatePartitionedIndex(parentIdx, parentTbl);
 	}
@@ -23506,9 +23504,7 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 	Relation	inheritsRel;
 	SysScanDesc scan;
 	ScanKeyData key;
-	int			nparts;
 	int			tuples = 0;
-	int			local_tuples = 0;
 	HeapTuple	inhTup;
 	bool		updated = false;
 
@@ -23518,13 +23514,6 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 	 * Scan pg_inherits for this parent index.  Count each valid index we find
 	 * (verifying the pg_index entry for each), and if we reach the total
 	 * amount we expect, we can mark this parent index as valid.
-	 *
-	 * For a global temporary index, an index may be valid in pg_index, but
-	 * not in this session (or vice versa), so we count the indexes valid in
-	 * pg_index and those valid in this session separately.  The former
-	 * determine whether to mark the parent index valid in pg_index, and the
-	 * latter whether to mark it valid in this session.  For other indexes,
-	 * the two counts are the same.
 	 */
 	inheritsRel = table_open(InheritsRelationId, AccessShareLock);
 	ScanKeyInit(&key, Anum_pg_inherits_inhparent,
@@ -23536,10 +23525,8 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 	{
 		Form_pg_inherits inhForm = (Form_pg_inherits) GETSTRUCT(inhTup);
 
-		if (get_index_catalog_isvalid(inhForm->inhrelid))
-			tuples += 1;
 		if (get_index_isvalid(inhForm->inhrelid))
-			local_tuples += 1;
+			tuples += 1;
 	}
 
 	/* Done with pg_inherits */
@@ -23548,43 +23535,42 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 
 	/*
 	 * If we found as many inherited indexes as the partitioned table has
-	 * partitions, we're good; update pg_index to set indisvalid, and likewise
-	 * the session-local value for a global temporary index.
+	 * partitions, we're good; update pg_index to set indisvalid.  For a
+	 * global temporary index, we update the session-local value instead.
 	 */
-	nparts = RelationGetPartitionDesc(partedTbl, true)->nparts;
-
-	if (tuples == nparts)
+	if (tuples == RelationGetPartitionDesc(partedTbl, true)->nparts)
 	{
-		Relation	idxRel;
-		HeapTuple	indTup;
-		Form_pg_index indexForm;
+		if (RelationIsGlobalTemp(partedIdx))
+		{
+			GtrInfo    *gtr_info;
 
-		idxRel = table_open(IndexRelationId, RowExclusiveLock);
-		indTup = SearchSysCacheCopy1(INDEXRELID,
-									 ObjectIdGetDatum(RelationGetRelid(partedIdx)));
-		if (!HeapTupleIsValid(indTup))
-			elog(ERROR, "cache lookup failed for index %u",
-				 RelationGetRelid(partedIdx));
-		indexForm = (Form_pg_index) GETSTRUCT(indTup);
+			gtr_info = GetGlobalTempRelationInfoForUpdate(RelationGetRelid(partedIdx));
+			gtr_info->indisvalid = true;
 
-		indexForm->indisvalid = true;
+			CacheInvalidateRelcache(partedIdx);
+		}
+		else
+		{
+			Relation	idxRel;
+			HeapTuple	indTup;
+			Form_pg_index indexForm;
+
+			idxRel = table_open(IndexRelationId, RowExclusiveLock);
+			indTup = SearchSysCacheCopy1(INDEXRELID,
+										 ObjectIdGetDatum(RelationGetRelid(partedIdx)));
+			if (!HeapTupleIsValid(indTup))
+				elog(ERROR, "cache lookup failed for index %u",
+					 RelationGetRelid(partedIdx));
+			indexForm = (Form_pg_index) GETSTRUCT(indTup);
+
+			indexForm->indisvalid = true;
+
+			CatalogTupleUpdate(idxRel, &indTup->t_self, indTup);
+
+			table_close(idxRel, RowExclusiveLock);
+			heap_freetuple(indTup);
+		}
 		updated = true;
-
-		CatalogTupleUpdate(idxRel, &indTup->t_self, indTup);
-
-		table_close(idxRel, RowExclusiveLock);
-		heap_freetuple(indTup);
-	}
-
-	if (local_tuples == nparts && RelationIsGlobalTemp(partedIdx))
-	{
-		GtrInfo    *gtr_info;
-
-		gtr_info = GetGlobalTempRelationInfoForUpdate(RelationGetRelid(partedIdx));
-		gtr_info->indisvalid = true;
-		updated = true;
-
-		CacheInvalidateRelcache(partedIdx);
 	}
 
 	/*
@@ -23605,8 +23591,7 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 		parentTblId = get_partition_parent(RelationGetRelid(partedTbl), false);
 		parentIdx = relation_open(parentIdxId, AccessExclusiveLock);
 		parentTbl = relation_open(parentTblId, AccessExclusiveLock);
-		Assert(!parentIdx->rd_index->indisvalid ||
-			   RelationIsGlobalTemp(parentIdx));
+		Assert(!parentIdx->rd_index->indisvalid);
 
 		validatePartitionedIndex(parentIdx, parentTbl);
 

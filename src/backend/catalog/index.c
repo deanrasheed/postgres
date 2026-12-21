@@ -637,7 +637,11 @@ UpdateIndexRelation(Oid indexoid,
 	pg_index = table_open(IndexRelationId, RowExclusiveLock);
 
 	/*
-	 * Build a pg_index tuple
+	 * Build a pg_index tuple.
+	 *
+	 * For an index on a global temporary table, we always set indisvalid and
+	 * indisready true in pg_index, since those are the defaults we want when
+	 * opening the index, unless a session-local override applies.
 	 */
 	values[Anum_pg_index_indexrelid - 1] = ObjectIdGetDatum(indexoid);
 	values[Anum_pg_index_indrelid - 1] = ObjectIdGetDatum(heapoid);
@@ -649,9 +653,11 @@ UpdateIndexRelation(Oid indexoid,
 	values[Anum_pg_index_indisexclusion - 1] = BoolGetDatum(isexclusion);
 	values[Anum_pg_index_indimmediate - 1] = BoolGetDatum(immediate);
 	values[Anum_pg_index_indisclustered - 1] = BoolGetDatum(false);
-	values[Anum_pg_index_indisvalid - 1] = BoolGetDatum(isvalid);
+	values[Anum_pg_index_indisvalid - 1] =
+		BoolGetDatum(relpersistence == RELPERSISTENCE_GLOBAL_TEMP ? true : isvalid);
 	values[Anum_pg_index_indcheckxmin - 1] = BoolGetDatum(false);
-	values[Anum_pg_index_indisready - 1] = BoolGetDatum(isready);
+	values[Anum_pg_index_indisready - 1] =
+		BoolGetDatum(relpersistence == RELPERSISTENCE_GLOBAL_TEMP ? true : isready);
 	values[Anum_pg_index_indislive - 1] = BoolGetDatum(true);
 	values[Anum_pg_index_indisreplident - 1] = BoolGetDatum(false);
 	values[Anum_pg_index_indkey - 1] = PointerGetDatum(indkey);

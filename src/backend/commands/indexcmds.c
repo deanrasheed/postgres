@@ -1374,7 +1374,6 @@ DefineIndex(ParseState *pstate,
 			int			nparts = partdesc->nparts;
 			Oid		   *part_oids = palloc_array(Oid, nparts);
 			bool		invalidate_parent = false;
-			bool		invalidate_parent_locally = false;
 			Relation	parentIndex;
 			TupleDesc	parentDesc;
 
@@ -1549,17 +1548,8 @@ DefineIndex(ParseState *pstate,
 														  createdConstraintId,
 														  childRelid);
 
-						/*
-						 * If the attached index is invalid, the parent must
-						 * be marked invalid too.  For a global temporary
-						 * index, it may be valid in pg_index, but not in this
-						 * session, in which case the parent should only be
-						 * marked invalid in this session.
-						 */
-						if (!get_index_catalog_isvalid(cldidxid))
+						if (!cldidx->rd_index->indisvalid)
 							invalidate_parent = true;
-						else if (!cldidx->rd_index->indisvalid)
-							invalidate_parent_locally = true;
 
 						found = true;
 
@@ -1633,10 +1623,8 @@ DefineIndex(ParseState *pstate,
 					 * could be possible that it has been switched as invalid
 					 * when recursing across multiple partition levels.
 					 */
-					if (!get_index_catalog_isvalid(childAddr.objectId))
+					if (!get_index_isvalid(childAddr.objectId))
 						invalidate_parent = true;
-					else if (!get_index_isvalid(childAddr.objectId))
-						invalidate_parent_locally = true;
 				}
 
 				free_attrmap(attmap);
@@ -1652,12 +1640,9 @@ DefineIndex(ParseState *pstate,
 			if (invalidate_parent)
 			{
 				/*
-				 * For a global temporary index, we update indisvalid in both
-				 * pg_index and the session-local GtrInfo struct, so that the
-				 * change applies to this session and all future sessions.
+				 * For a global temporary index, we update our session-local
+				 * GtrInfo struct, without touching pg_index.
 				 */
-				index_set_state_flags(indexRelationId, INDEX_DROP_CLEAR_VALID);
-
 				if (rel_is_global_temp(indexRelationId))
 				{
 					GtrInfo    *gtr_info;
@@ -1665,29 +1650,13 @@ DefineIndex(ParseState *pstate,
 					gtr_info = GetGlobalTempRelationInfoForUpdate(indexRelationId);
 					gtr_info->indisvalid = false;
 				}
+				else
+					index_set_state_flags(indexRelationId, INDEX_DROP_CLEAR_VALID);
 
 				/*
 				 * CCI here to make this update visible, in case this recurses
 				 * across multiple partition levels.
 				 */
-				CommandCounterIncrement();
-			}
-			else if (invalidate_parent_locally)
-			{
-				GtrInfo    *gtr_info;
-
-				/*
-				 * A global temporary index that is valid in pg_index, but not
-				 * in this session, was attached.  Mark our index invalid in
-				 * this session only, leaving pg_index alone, since other
-				 * sessions may have valid indexes on all partitions.
-				 */
-				Assert(rel_is_global_temp(indexRelationId));
-
-				gtr_info = GetGlobalTempRelationInfoForUpdate(indexRelationId);
-				gtr_info->indisvalid = false;
-
-				CacheInvalidateRelcacheByRelid(indexRelationId);
 				CommandCounterIncrement();
 			}
 		}

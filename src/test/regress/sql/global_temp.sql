@@ -723,8 +723,8 @@ ALTER TABLE gtt_parted DETACH PARTITION gtt_part2;
 DROP TABLE perm_parted, gtt_parted, gtt_part2, gtt_part3, perm_part,
            perm_parent, gtt_parent CASCADE;
 
--- Partitioned indexes: a session-local copy of indisvalid is kept, and
--- updated together with pg_index when a partitioned index becomes valid
+-- Partitioned indexes: pg_index.indisvalid is always true, and the
+-- session-local override reflects the true valid state of the index
 CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
 CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES IN (2);
@@ -754,8 +754,8 @@ SELECT * FROM gtt1_index_info ORDER BY 1;
 DROP VIEW gtt1_index_info;
 DROP TABLE gtt1;
 
--- A partitioned index attaching an index that is invalid in pg_index is
--- invalid in pg_index too
+-- A partitioned index attaching an index that is invalid is also invalid,
+-- but only locally; all indexes remain valid in pg_index
 CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1, 2)
   PARTITION BY LIST (a);
