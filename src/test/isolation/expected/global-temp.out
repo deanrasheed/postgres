@@ -745,3 +745,78 @@ step b1: BEGIN;
 step drop2_1: DROP TABLE gtt2;
 step prep1: PREPARE TRANSACTION 'gtt';
 ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+
+starting permutation: ins1 views1 views2 insp2 views2 disc1 views1 views2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step views1: 
+  SELECT tablename, initialized, has_data FROM pg_global_temp_tables
+   WHERE tablename IN ('gtt', 'gtt_parted', 'gtt_p1', 'gtt_p2', 'gtt_delete')
+   ORDER BY 1;
+
+tablename |initialized|has_data
+----------+-----------+--------
+gtt       |t          |t       
+gtt_delete|f          |f       
+gtt_p1    |f          |f       
+gtt_p2    |f          |f       
+gtt_parted|f          |f       
+(5 rows)
+
+step views2: 
+  SELECT tablename, initialized, has_data FROM pg_global_temp_tables
+   WHERE tablename IN ('gtt', 'gtt_parted', 'gtt_p1', 'gtt_p2', 'gtt_delete')
+   ORDER BY 1;
+
+tablename |initialized|has_data
+----------+-----------+--------
+gtt       |f          |f       
+gtt_delete|f          |f       
+gtt_p1    |f          |f       
+gtt_p2    |f          |f       
+gtt_parted|f          |f       
+(5 rows)
+
+step insp2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step views2: 
+  SELECT tablename, initialized, has_data FROM pg_global_temp_tables
+   WHERE tablename IN ('gtt', 'gtt_parted', 'gtt_p1', 'gtt_p2', 'gtt_delete')
+   ORDER BY 1;
+
+tablename |initialized|has_data
+----------+-----------+--------
+gtt       |f          |f       
+gtt_delete|f          |f       
+gtt_p1    |t          |t       
+gtt_p2    |t          |t       
+gtt_parted|t          |f       
+(5 rows)
+
+step disc1: DISCARD GLOBAL TEMP;
+step views1: 
+  SELECT tablename, initialized, has_data FROM pg_global_temp_tables
+   WHERE tablename IN ('gtt', 'gtt_parted', 'gtt_p1', 'gtt_p2', 'gtt_delete')
+   ORDER BY 1;
+
+tablename |initialized|has_data
+----------+-----------+--------
+gtt       |f          |f       
+gtt_delete|f          |f       
+gtt_p1    |f          |f       
+gtt_p2    |f          |f       
+gtt_parted|f          |f       
+(5 rows)
+
+step views2: 
+  SELECT tablename, initialized, has_data FROM pg_global_temp_tables
+   WHERE tablename IN ('gtt', 'gtt_parted', 'gtt_p1', 'gtt_p2', 'gtt_delete')
+   ORDER BY 1;
+
+tablename |initialized|has_data
+----------+-----------+--------
+gtt       |f          |f       
+gtt_delete|f          |f       
+gtt_p1    |t          |t       
+gtt_p2    |t          |t       
+gtt_parted|t          |f       
+(5 rows)
+

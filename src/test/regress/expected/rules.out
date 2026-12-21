@@ -1346,6 +1346,86 @@ pg_dsm_registry_allocations| SELECT name,
     type,
     size
    FROM pg_get_dsm_registry_allocations() pg_get_dsm_registry_allocations(name, type, size);
+pg_effective_class| SELECT c.oid,
+    c.relname,
+    c.relnamespace,
+    c.reltype,
+    c.reloftype,
+    c.relowner,
+    c.relam,
+    COALESCE(g.relfilenode, c.relfilenode) AS relfilenode,
+    COALESCE(g.reltablespace, c.reltablespace) AS reltablespace,
+    COALESCE(g.relpages, c.relpages) AS relpages,
+    COALESCE(g.reltuples, c.reltuples) AS reltuples,
+    COALESCE(g.relallvisible, c.relallvisible) AS relallvisible,
+    COALESCE(g.relallfrozen, c.relallfrozen) AS relallfrozen,
+    c.reltoastrelid,
+    c.relhasindex,
+    c.relisshared,
+    c.relpersistence,
+    c.relkind,
+    c.reloncommit,
+    c.relnatts,
+    c.relchecks,
+    c.relhasrules,
+    c.relhastriggers,
+    c.relhassubclass,
+    c.relrowsecurity,
+    c.relforcerowsecurity,
+    c.relispopulated,
+    c.relreplident,
+    c.relispartition,
+    c.relrewrite,
+    COALESCE(g.relfrozenxid, c.relfrozenxid) AS relfrozenxid,
+    COALESCE(g.relminmxid, c.relminmxid) AS relminmxid,
+    c.relacl,
+    c.reloptions,
+    c.relpartbound
+   FROM (pg_class c
+     LEFT JOIN LATERAL ( SELECT pg_global_temp_relation_info.relfilenode,
+            pg_global_temp_relation_info.reltablespace,
+            pg_global_temp_relation_info.relpages,
+            pg_global_temp_relation_info.reltuples,
+            pg_global_temp_relation_info.relallvisible,
+            pg_global_temp_relation_info.relallfrozen,
+            pg_global_temp_relation_info.relfrozenxid,
+            pg_global_temp_relation_info.relminmxid,
+            pg_global_temp_relation_info.has_data
+           FROM pg_global_temp_relation_info((
+                CASE c.relpersistence
+                    WHEN 'g'::"char" THEN c.oid
+                    ELSE NULL::oid
+                END)::regclass) pg_global_temp_relation_info(relfilenode, reltablespace, relpages, reltuples, relallvisible, relallfrozen, relfrozenxid, relminmxid, has_data)) g ON (true));
+pg_effective_index| SELECT i.indexrelid,
+    i.indrelid,
+    i.indnatts,
+    i.indnkeyatts,
+    i.indisunique,
+    i.indnullsnotdistinct,
+    i.indisprimary,
+    i.indisexclusion,
+    i.indimmediate,
+    i.indisclustered,
+    COALESCE(g.indisvalid, i.indisvalid) AS indisvalid,
+    i.indcheckxmin,
+    COALESCE(g.indisready, i.indisready) AS indisready,
+    i.indislive,
+    i.indisreplident,
+    i.indkey,
+    i.indcollation,
+    i.indclass,
+    i.indoption,
+    i.indexprs,
+    i.indpred
+   FROM ((pg_index i
+     JOIN pg_class c ON ((c.oid = i.indexrelid)))
+     LEFT JOIN LATERAL ( SELECT pg_global_temp_index_info.indisvalid,
+            pg_global_temp_index_info.indisready
+           FROM pg_global_temp_index_info((
+                CASE c.relpersistence
+                    WHEN 'g'::"char" THEN c.oid
+                    ELSE NULL::oid
+                END)::regclass) pg_global_temp_index_info(indisvalid, indisready)) g ON (true));
 pg_file_settings| SELECT sourcefile,
     sourceline,
     seqno,
@@ -1354,6 +1434,18 @@ pg_file_settings| SELECT sourcefile,
     applied,
     error
    FROM pg_show_all_file_settings() a(sourcefile, sourceline, seqno, name, setting, applied, error);
+pg_global_temp_tables| SELECT n.nspname AS schemaname,
+    c.relname AS tablename,
+    c.oid AS tableoid,
+    pg_get_userbyid(c.relowner) AS tableowner,
+    t.spcname AS tablespace,
+    (g.* IS NOT NULL) AS initialized,
+    COALESCE(g.has_data, false) AS has_data
+   FROM (((pg_class c
+     LEFT JOIN pg_namespace n ON ((n.oid = c.relnamespace)))
+     LEFT JOIN LATERAL pg_global_temp_relation_info((c.oid)::regclass) g(relfilenode, reltablespace, relpages, reltuples, relallvisible, relallfrozen, relfrozenxid, relminmxid, has_data) ON (true))
+     LEFT JOIN pg_tablespace t ON ((t.oid = COALESCE(g.reltablespace, c.reltablespace))))
+  WHERE ((c.relkind = ANY (ARRAY['r'::"char", 'p'::"char"])) AND (c.relpersistence = 'g'::"char"));
 pg_group| SELECT rolname AS groname,
     oid AS grosysid,
     ARRAY( SELECT pg_auth_members.member
