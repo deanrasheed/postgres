@@ -1525,7 +1525,7 @@ CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
 CREATE GLOBAL TEMP TABLE gtt2 (a int) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt2_p1 PARTITION OF gtt2 FOR VALUES IN (1);
 CREATE GLOBAL TEMP TABLE gtt3 (a int) TABLESPACE regress_global_temp_tblspc;
-CREATE TABLE perm1 (a int);
+CREATE TABLE perm1 (a int PRIMARY KEY);
 CREATE VIEW gtt_tables AS
   SELECT tablename, tableowner, tablespace, initialized, has_data
     FROM pg_global_temp_tables
@@ -1581,9 +1581,13 @@ REINDEX TABLE gtt1;
 SELECT * FROM gtt_class_diffs ORDER BY 1;
 SELECT relpages > 0 AS relpages, reltuples
   FROM pg_effective_class WHERE oid = 'gtt1'::regclass;
--- Other relations' rows are unchanged, in every column
-SELECT count(*) FROM pg_class c JOIN pg_effective_class e ON e.oid = c.oid
- WHERE c.relpersistence <> 'g' AND c::text <> e::text;
+-- Other relations' rows are unchanged, in every column (only check this
+-- schema's relations, since other tests running concurrently may update
+-- other rows in place, between reading pg_class and pg_effective_class)
+SELECT count(*) AS checked, count(*) FILTER (WHERE c::text <> e::text) AS diffs
+  FROM pg_class c JOIN pg_effective_class e ON e.oid = c.oid
+ WHERE c.relpersistence <> 'g'
+   AND c.relnamespace = 'global_temp_tests'::regnamespace;
 
 -- pg_effective_index has the same rows as pg_index, and differs only in the
 -- session-local columns of global temporary indexes
@@ -1602,10 +1606,11 @@ SELECT e.indexrelid::regclass, i.indisvalid AS global_valid,
   FROM pg_index i JOIN pg_effective_index e ON e.indexrelid = i.indexrelid
  WHERE i.indrelid::regclass::text ~ '^gtt'
  ORDER BY 1;
-SELECT count(*) FROM pg_index i JOIN pg_effective_index e
-    ON e.indexrelid = i.indexrelid
- WHERE i::text <> e::text
-   AND (SELECT relpersistence FROM pg_class WHERE oid = i.indexrelid) <> 'g';
+SELECT count(*) AS checked, count(*) FILTER (WHERE i::text <> e::text) AS diffs
+  FROM pg_index i JOIN pg_effective_index e ON e.indexrelid = i.indexrelid
+       JOIN pg_class c ON c.oid = i.indexrelid
+ WHERE c.relpersistence <> 'g'
+   AND c.relnamespace = 'global_temp_tests'::regnamespace;
 
 DROP VIEW gtt_tables, gtt_class_diffs;
 DROP TABLE gtt1, gtt2, gtt3, perm1;
