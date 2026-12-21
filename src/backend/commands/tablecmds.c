@@ -2198,6 +2198,11 @@ ExecuteTruncateGuts(List *explicit_rels,
 	 * (we need AccessExclusiveLock for ResetSequence), and check permissions.
 	 * We want to do this early since it's pointless to do all the truncation
 	 * work only to fail on sequence permissions.
+	 *
+	 * A global temporary sequence is only reset in this session, so, as with
+	 * the global temporary tables that own them, RowExclusiveLock is enough.
+	 * This conflicts with ALTER SEQUENCE and DROP SEQUENCE in other sessions,
+	 * but not with other sessions using the sequence.
 	 */
 	if (restart_seqs)
 	{
@@ -2212,7 +2217,10 @@ ExecuteTruncateGuts(List *explicit_rels,
 				Oid			seq_relid = lfirst_oid(seqcell);
 				Relation	seq_rel;
 
-				seq_rel = relation_open(seq_relid, AccessExclusiveLock);
+				seq_rel = relation_open(seq_relid,
+										get_rel_persistence(seq_relid) ==
+										RELPERSISTENCE_GLOBAL_TEMP ?
+										RowExclusiveLock : AccessExclusiveLock);
 
 				/* This check must match AlterSequence! */
 				if (!object_ownercheck(RelationRelationId, seq_relid, GetUserId()))

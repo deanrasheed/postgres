@@ -132,6 +132,9 @@ RelationCreateStorage(Oid relid, RelFileLocator rlocator, char relpersistence,
 	/* relid is only needed for global temporary relations */
 	Assert(OidIsValid(relid) || relpersistence != RELPERSISTENCE_GLOBAL_TEMP);
 
+	/* Creating storage for them is always transactional */
+	Assert(register_delete || relpersistence != RELPERSISTENCE_GLOBAL_TEMP);
+
 	switch (relpersistence)
 	{
 		case RELPERSISTENCE_TEMP:
