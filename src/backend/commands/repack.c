@@ -1506,23 +1506,13 @@ copy_table_data(Relation NewHeap, Relation OldHeap, Relation OldIndex,
 	 * tuples.
 	 *
 	 * We don't need to open the toast relation here, just lock it.  The lock
-	 * will be held till end of transaction.  However, a global temporary
-	 * toast table must be opened, to make sure that it is initialized in this
-	 * session (it might not have been used yet), since its storage will be
-	 * swapped by content.
+	 * will be held till end of transaction.
 	 *
 	 * Concurrent repack must hold this lock already; see cluster_rel().
 	 */
 	if (OldHeap->rd_rel->reltoastrelid)
 	{
-		if (RelationIsGlobalTemp(OldHeap))
-		{
-			Assert(!concurrent);
-			relation_close(relation_open(OldHeap->rd_rel->reltoastrelid,
-										 lmode),
-						   NoLock);
-		}
-		else if (!concurrent)
+		if (!concurrent)
 			LockRelationOid(OldHeap->rd_rel->reltoastrelid, lmode);
 		else
 			Assert(CheckRelationOidLockedByMe(OldHeap->rd_rel->reltoastrelid,
@@ -2171,6 +2161,14 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 		(relform1->reltoastrelid || relform2->reltoastrelid))
 		elog(ERROR, "cannot swap toast by links for global temporary relation \"%s\"",
 			 NameStr(relform1->relname));
+
+	/*
+	 * Make sure that both relations are initialized in this session.  They
+	 * might not have been used yet, e.g., if this session has never stored
+	 * any values in the TOAST table.
+	 */
+	relation_close(relation_open(r1, NoLock), NoLock);
+	relation_close(relation_open(r2, NoLock), NoLock);
 
 	gtr_info1 = GetGlobalTempRelationInfoForUpdate(r1);
 	gtr_info2 = GetGlobalTempRelationInfoForUpdate(r2);
