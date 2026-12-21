@@ -1332,11 +1332,179 @@ SELECT * FROM gtt1;
 DROP TABLE gtt1;
 
 --
+-- TRUNCATE
+--
+
+-- Relation locks held by this session on the objects in this schema (and
+-- their TOAST tables and indexes)
+CREATE VIEW gtt_locks AS
+  SELECT CASE WHEN c.relnamespace = 'pg_toast'::regnamespace
+              THEN 'toast of ' ||
+                   (SELECT t.relname FROM pg_class t
+                     WHERE c.oid IN (t.reltoastrelid,
+                                     (SELECT indexrelid FROM pg_index
+                                       WHERE indrelid = t.reltoastrelid)))
+              ELSE c.relname::text END AS rel,
+         c.relkind, l.mode
+    FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+   WHERE l.locktype = 'relation' AND l.pid = pg_backend_pid()
+     AND l.mode <> 'AccessShareLock'
+     AND (c.relnamespace = 'global_temp_tests'::regnamespace OR
+          c.oid IN (SELECT reltoastrelid FROM pg_class
+                     WHERE relnamespace = 'global_temp_tests'::regnamespace) OR
+          c.oid IN (SELECT i.indexrelid FROM pg_index i, pg_class t
+                     WHERE i.indrelid = t.reltoastrelid
+                       AND t.relnamespace = 'global_temp_tests'::regnamespace));
+
+-- TRUNCATE gives the table, its indexes, and its TOAST table new, empty
+-- session-local storage, taking only RowExclusiveLock on each
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+INSERT INTO gtt1 SELECT x, repeat('x', 5000) FROM generate_series(1, 10) x;
+ANALYZE gtt1;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+SELECT * FROM gtt_stats('gtt1', 'gtt1_pkey');
+SELECT relfrozenxid <> 0 AS has_frozenxid
+  FROM pg_global_temp_relation_info('gtt1');
+BEGIN;
+TRUNCATE gtt1;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+SELECT * FROM gtt1;
+-- (has_data is only cleared at commit)
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+COMMIT;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+SELECT * FROM gtt_stats('gtt1', 'gtt1_pkey');
+SELECT relfrozenxid <> 0 AS has_frozenxid
+  FROM pg_global_temp_relation_info('gtt1');
+SELECT * FROM frozen_xids_check();
+-- The indexes still work
+INSERT INTO gtt1 VALUES (1, 'Row 1'), (2, 'Row 2');
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM gtt1 WHERE a = 2;
+SELECT * FROM gtt1 WHERE a = 2;
+RESET enable_seqscan;
+INSERT INTO gtt1 VALUES (1, 'Dup'); -- fail
+
+-- TRUNCATE is rolled back with the (sub)transaction that did it
+BEGIN;
+TRUNCATE gtt1;
+ROLLBACK;
+SELECT * FROM gtt1 ORDER BY a;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+BEGIN;
+SAVEPOINT sp;
+TRUNCATE gtt1;
+INSERT INTO gtt1 VALUES (3, 'Row 3');
+ROLLBACK TO sp;
+SELECT * FROM gtt1 ORDER BY a;
+TRUNCATE gtt1;
+INSERT INTO gtt1 VALUES (3, 'Row 3');
+COMMIT;
+SELECT * FROM gtt1 ORDER BY a;
+
+-- A second TRUNCATE in the same (sub)transaction, or of a table created in
+-- it, truncates the new storage in place
+BEGIN;
+TRUNCATE gtt1;
+SELECT relfilenode AS first_relfilenode
+  FROM pg_global_temp_relation_info('gtt1') \gset
+INSERT INTO gtt1 VALUES (4, 'Row 4');
+TRUNCATE gtt1;
+SELECT relfilenode = :first_relfilenode AS same_storage
+  FROM pg_global_temp_relation_info('gtt1');
+SELECT * FROM gtt1;
+CREATE GLOBAL TEMP TABLE gtt2 (a int PRIMARY KEY);
+INSERT INTO gtt2 VALUES (1);
+TRUNCATE gtt2;
+SELECT * FROM gtt_state('gtt2', 'gtt2_pkey');
+COMMIT;
+SELECT * FROM gtt2;
+DROP TABLE gtt2;
+
+-- ON COMMIT DELETE ROWS tables can be truncated too
+CREATE GLOBAL TEMP TABLE gtt2 (a int) ON COMMIT DELETE ROWS;
+BEGIN;
+INSERT INTO gtt2 VALUES (1);
+TRUNCATE gtt2;
+SELECT * FROM gtt2;
+COMMIT;
+DROP TABLE gtt2;
+
+-- Partitioned tables: all partitions are global temporary, and are locked
+-- with RowExclusiveLock
+CREATE GLOBAL TEMP TABLE gtt2 (a int, b text) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt2_p1 PARTITION OF gtt2 FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt2_p2 PARTITION OF gtt2 FOR VALUES IN (2);
+INSERT INTO gtt2 VALUES (1, 'p1'), (2, 'p2');
+TRUNCATE ONLY gtt2; -- fail
+BEGIN;
+TRUNCATE gtt2;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+COMMIT;
+SELECT * FROM gtt2;
+INSERT INTO gtt2 VALUES (1, 'p1'), (2, 'p2');
+TRUNCATE gtt2_p1;
+SELECT * FROM gtt2;
+DROP TABLE gtt2;
+
+-- Inheritance: children are locked according to their own persistence if the
+-- parent is global temporary, otherwise they all get AccessExclusiveLock
+CREATE GLOBAL TEMP TABLE gtt2 (a int);
+CREATE GLOBAL TEMP TABLE gtt2_c1 () INHERITS (gtt2);
+CREATE TABLE perm2_c2 () INHERITS (gtt2);
+CREATE TABLE perm3 (a int);
+CREATE GLOBAL TEMP TABLE gtt3_c1 () INHERITS (perm3);
+INSERT INTO gtt2 VALUES (1);
+INSERT INTO gtt2_c1 VALUES (2);
+INSERT INTO perm2_c2 VALUES (3);
+INSERT INTO gtt3_c1 VALUES (4);
+BEGIN;
+TRUNCATE gtt2;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+SELECT * FROM gtt2;
+ROLLBACK;
+BEGIN;
+TRUNCATE ONLY gtt2;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+SELECT tableoid::regclass, * FROM gtt2 ORDER BY a;
+ROLLBACK;
+BEGIN;
+TRUNCATE perm3;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+SELECT * FROM perm3;
+ROLLBACK;
+DROP TABLE gtt2, perm3 CASCADE;
+
+-- Foreign keys: TRUNCATE CASCADE also uses RowExclusiveLock on the
+-- referencing global temporary tables
+CREATE GLOBAL TEMP TABLE gtt2 (a int REFERENCES gtt1);
+INSERT INTO gtt1 VALUES (3, 'Row 3');
+INSERT INTO gtt2 VALUES (3);
+TRUNCATE gtt1; -- fail
+BEGIN;
+TRUNCATE gtt1 CASCADE;
+SELECT * FROM gtt_locks ORDER BY 1, 2, 3;
+COMMIT;
+SELECT * FROM gtt1;
+SELECT * FROM gtt2;
+TRUNCATE gtt1, gtt2 RESTART IDENTITY;
+DROP TABLE gtt2;
+
+-- TRUNCATE doesn't change pg_class or pg_index
+SELECT count(*) FROM pg_class c, pg_global_temp_relation_info(c.oid) t
+ WHERE c.relname ~ '^gtt1' AND c.relfilenode = t.relfilenode;
+SELECT c.relname, i.indisvalid, i.indisready, i.indcheckxmin
+  FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid
+ WHERE c.relname ~ '^gtt1';
+
+DROP TABLE gtt1;
+DROP VIEW gtt_locks;
+
+--
 -- Commands not supported for global temporary tables
 --
 CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY);
 INSERT INTO gtt1 VALUES (1);
-TRUNCATE gtt1; -- fail
 REPACK gtt1; -- fail
 CLUSTER gtt1 USING gtt1_pkey; -- fail
 VACUUM FULL gtt1; -- skipped with a warning
