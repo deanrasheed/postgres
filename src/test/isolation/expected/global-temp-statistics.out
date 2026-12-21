@@ -1,0 +1,611 @@
+Parsed test spec with 2 sessions
+
+starting permutation: ins1 an1 stats2 ins2 an2 stats1 stats2 est1 est2
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step an2: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                               |most_common_vals     
+---------+-----------------------------------------+---------------------
+a        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+b        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
+(4 rows)
+
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+          25
+(1 row)
+
+step est2: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+          10
+(1 row)
+
+
+starting permutation: ins1 ins2 b2 an2 an1 stats1 stats2 c2 stats2
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step b2: BEGIN;
+step an2: ANALYZE gtt;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                               |most_common_vals     
+---------+-----------------------------------------+---------------------
+a        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+b        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
+(4 rows)
+
+step c2: COMMIT;
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                               |most_common_vals     
+---------+-----------------------------------------+---------------------
+a        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+b        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
+(4 rows)
+
+
+starting permutation: ins1 ins2 an1 b2 an2 stats2 est2 c2 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step b2: BEGIN;
+step an2: ANALYZE gtt;
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                               |most_common_vals     
+---------+-----------------------------------------+---------------------
+a        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+b        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
+(4 rows)
+
+step est2: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+          10
+(1 row)
+
+step c2: COMMIT;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+
+starting permutation: ins1 an1 ins2 b2 an2 r2 stats2 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step b2: BEGIN;
+step an2: ANALYZE gtt;
+step r2: ROLLBACK;
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+
+starting permutation: ins1 an1 rows1 drop2 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step drop2: DROP TABLE gtt;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       0
+(1 row)
+
+
+starting permutation: ins1 an1 rows1 dropstats2 stats1 rows1 drop2 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step dropstats2: DROP STATISTICS gtt_stats;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+a   |         4|{0,1,2,3}       
+b   |         4|{0,1,2,3}       
+c   |         4|{0,1,2,3}       
+(3 rows)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step drop2: DROP TABLE gtt;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       0
+(1 row)
+
+
+starting permutation: ins1 b2 ins2 an2 dropstats2 an1 c2 rows1 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step b2: BEGIN;
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step an2: ANALYZE gtt;
+step dropstats2: DROP STATISTICS gtt_stats;
+step an1: ANALYZE gtt; <waiting ...>
+step c2: COMMIT;
+step an1: <... completed>
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       0
+(1 row)
+
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+a   |         4|{0,1,2,3}       
+b   |         4|{0,1,2,3}       
+c   |         4|{0,1,2,3}       
+(3 rows)
+
+
+starting permutation: ins2 b1 ins1 an1 dropstats2 c1 rows1 stats1
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step b1: BEGIN;
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step dropstats2: DROP STATISTICS gtt_stats; <waiting ...>
+step c1: COMMIT;
+step dropstats2: <... completed>
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+a   |         4|{0,1,2,3}       
+b   |         4|{0,1,2,3}       
+c   |         4|{0,1,2,3}       
+(3 rows)
+
+
+starting permutation: ins1 an1 trunc1 est1 type2 est1 stats1 rows1 ins1 an1 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+         535
+(1 row)
+
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           1
+(1 row)
+
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+
+starting permutation: ins1 an1 trunc1 type2 b1 rows1 r1 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step b1: BEGIN;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+step r1: ROLLBACK;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+
+starting permutation: ins1 an1 trunc1 b1 rows1 type2 stats1 rows1 r1 rows1 est1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step b1: BEGIN;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+step r1: ROLLBACK;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           1
+(1 row)
+
+
+starting permutation: ins1 an1 trunc1 est1 b2 type2 est1 c2 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+         535
+(1 row)
+
+step b2: BEGIN;
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1'''); <waiting ...>
+step c2: COMMIT;
+step est1: <... completed>
+row_estimate
+------------
+           1
+(1 row)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+
+starting permutation: parted1 partedstats1 partedtype2 partedstats1
+step parted1: 
+  INSERT INTO gtt_parted SELECT x % 2 + 1, x FROM generate_series(1, 100) x;
+  ANALYZE gtt_parted;
+  TRUNCATE gtt_parted;
+
+step partedstats1: 
+  SELECT tablename, attname, inherited FROM pg_stats
+   WHERE tablename LIKE 'gtt_p%' ORDER BY 1, 2, 3;
+
+tablename |attname|inherited
+----------+-------+---------
+gtt_p1    |a      |f        
+gtt_p1    |b      |f        
+gtt_p2    |a      |f        
+gtt_p2    |b      |f        
+gtt_parted|a      |t        
+gtt_parted|b      |t        
+(6 rows)
+
+step partedtype2: ALTER TABLE gtt_parted ALTER COLUMN b TYPE text;
+step partedstats1: 
+  SELECT tablename, attname, inherited FROM pg_stats
+   WHERE tablename LIKE 'gtt_p%' ORDER BY 1, 2, 3;
+
+tablename|attname|inherited
+---------+-------+---------
+(0 rows)
+
+
+starting permutation: ins1 an1 trunc1 addcol2 stats1 typemod2 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step addcol2: ALTER TABLE gtt ADD COLUMN d float8 DEFAULT random();
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step typemod2: ALTER TABLE gtt ALTER COLUMN c TYPE varchar(2000);
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(1 row)
+
+
+starting permutation: b1 stats1 prep1 ins1 an1 stats1 ins2 an2 stats2 cprep1 stats1
+step b1: BEGIN;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step an2: ANALYZE gtt;
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                               |most_common_vals     
+---------+-----------------------------------------+---------------------
+a        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+b        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
+(4 rows)
+
+step cprep1: COMMIT PREPARED 'gtt_stats';
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+
+starting permutation: ins1 an1 b1 stats1 prep1 disc1 stats1 drop2 cprep1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step b1: BEGIN;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+step disc1: DISCARD GLOBAL TEMP;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step drop2: DROP TABLE gtt;
+step cprep1: COMMIT PREPARED 'gtt_stats';
+
+starting permutation: ins1 b1 an1 stats1 prep1 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step b1: BEGIN;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+
+starting permutation: ins1 an1 b1 stats1 disc1 prep1 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step b1: BEGIN;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step disc1: DISCARD GLOBAL TEMP;
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+
+starting permutation: ins1 an1 trunc1 type2 b1 prep1 est1 rprep1 est1 rows1 ins1 an1 stats1 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step b1: BEGIN;
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           1
+(1 row)
+
+step rprep1: ROLLBACK PREPARED 'gtt_stats';
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           1
+(1 row)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       2
+(1 row)
+
+
+starting permutation: ins1 an1 trunc1 type2 b1 prep1 est1 cprep1 est1 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step b1: BEGIN;
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           1
+(1 row)
+
+step cprep1: COMMIT PREPARED 'gtt_stats';
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           1
+(1 row)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+
+starting permutation: ins1 an1 parted1 drop2 b1 prep1 parteddrop2 rows1 cprep1 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step parted1: 
+  INSERT INTO gtt_parted SELECT x % 2 + 1, x FROM generate_series(1, 100) x;
+  ANALYZE gtt_parted;
+  TRUNCATE gtt_parted;
+
+step drop2: DROP TABLE gtt;
+step b1: BEGIN;
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+step parteddrop2: DROP TABLE gtt_parted;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step cprep1: COMMIT PREPARED 'gtt_stats';
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       0
+(1 row)
+

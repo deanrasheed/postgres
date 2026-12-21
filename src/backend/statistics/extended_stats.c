@@ -21,6 +21,7 @@
 #include "access/htup_details.h"
 #include "access/table.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_global_temp_statistic_ext_data.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
 #include "commands/defrem.h"
@@ -34,7 +35,9 @@
 #include "postmaster/autovacuum.h"
 #include "rewrite/rewriteHandler.h"
 #include "statistics/extended_stats_internal.h"
+#include "statistics/stat_utils.h"
 #include "statistics/statistics.h"
+#include "storage/lmgr.h"
 #include "utils/acl.h"
 #include "utils/array.h"
 #include "utils/attoptcache.h"
@@ -77,7 +80,7 @@ typedef struct StatExtEntry
 static List *fetch_statentries_for_relation(Relation pg_statext, Relation rel);
 static VacAttrStats **lookup_var_attr_stats(Bitmapset *attrs, List *exprs,
 											int nvacatts, VacAttrStats **vacatts);
-static void statext_store(Oid statOid, bool inh,
+static void statext_store(Oid relid, Oid statOid, bool inh,
 						  MVNDistinct *ndistinct, MVDependencies *dependencies,
 						  MCVList *mcv, Datum exprs, VacAttrStats **stats);
 static int	statext_compute_stattarget(int stattarget,
@@ -175,6 +178,25 @@ BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 		StatsBuildData *data;
 
 		/*
+		 * For a global temporary table, ANALYZE holds only AccessShareLock on
+		 * the table, which does not conflict with the
+		 * ShareUpdateExclusiveLock taken by a concurrent DROP STATISTICS.  So
+		 * lock the statistics object itself (DROP STATISTICS takes
+		 * AccessExclusiveLock on it), and check that it still exists.
+		 * Otherwise, we might store data for a statistics object that no
+		 * longer exists, leaving an orphaned row in
+		 * pg_global_temp_statistic_ext_data.
+		 */
+		if (RelationIsGlobalTemp(onerel))
+		{
+			LockDatabaseObject(StatisticExtRelationId, stat->statOid, 0,
+							   AccessShareLock);
+			if (!SearchSysCacheExists1(STATEXTOID,
+									   ObjectIdGetDatum(stat->statOid)))
+				continue;
+		}
+
+		/*
 		 * Check if we can build these stats based on the column analyzed. If
 		 * not, report this fact (except in autovacuum) and move on.
 		 */
@@ -246,7 +268,7 @@ BuildRelationExtStatistics(Relation onerel, bool inh, double totalrows,
 			continue;
 
 		/* store the statistics in the catalog */
-		statext_store(stat->statOid, inh,
+		statext_store(RelationGetRelid(onerel), stat->statOid, inh,
 					  ndistinct, dependencies, mcv, exprstats, stats);
 
 		/* for reporting progress */
@@ -824,16 +846,17 @@ lookup_var_attr_stats(Bitmapset *attrs, List *exprs,
  *	tuple.
  */
 static void
-statext_store(Oid statOid, bool inh,
+statext_store(Oid relid, Oid statOid, bool inh,
 			  MVNDistinct *ndistinct, MVDependencies *dependencies,
 			  MCVList *mcv, Datum exprs, VacAttrStats **stats)
 {
 	Relation	pg_stextdata;
+	SysCacheIdentifier cacheId;
 	HeapTuple	stup;
 	Datum		values[Natts_pg_statistic_ext_data];
 	bool		nulls[Natts_pg_statistic_ext_data];
 
-	pg_stextdata = table_open(StatisticExtDataRelationId, RowExclusiveLock);
+	pg_stextdata = open_pg_statistic_ext_data(relid, true, &cacheId);
 
 	memset(nulls, true, sizeof(nulls));
 	memset(values, 0, sizeof(values));
@@ -881,7 +904,7 @@ statext_store(Oid statOid, bool inh,
 	 * Delete the old tuple if it exists, and insert a new one. It's easier
 	 * than trying to update or insert, based on various conditions.
 	 */
-	RemoveStatisticsDataById(statOid, inh);
+	RemoveStatisticsDataById(relid, statOid, inh);
 
 	/* form and insert a new tuple */
 	stup = heap_form_tuple(RelationGetDescr(pg_stextdata), values, nulls);
@@ -1904,7 +1927,7 @@ statext_mcv_clauselist_selectivity(PlannerInfo *root, List *clauses, int varReli
 			MCVList    *mcv_list;
 
 			/* Load the MCV list stored in the statistics object */
-			mcv_list = statext_mcv_load(stat->statOid, rte->inh);
+			mcv_list = statext_mcv_load(rte->relid, stat->statOid, rte->inh);
 
 			/*
 			 * Compute the selectivity of the ORed list of clauses covered by
@@ -2391,7 +2414,7 @@ serialize_expr_stats(AnlExprData *exprdata, int nexprs)
  * data to use.
  */
 HeapTuple
-statext_expressions_load(Oid stxoid, bool inh, int idx)
+statext_expressions_load(Oid relid, Oid stxoid, bool inh, int idx)
 {
 	bool		isnull;
 	Datum		value;
@@ -2401,8 +2424,7 @@ statext_expressions_load(Oid stxoid, bool inh, int idx)
 	HeapTupleData tmptup;
 	HeapTuple	tup;
 
-	htup = SearchSysCache2(STATEXTDATASTXOID,
-						   ObjectIdGetDatum(stxoid), BoolGetDatum(inh));
+	htup = get_ext_stats_data_tuple(relid, stxoid, inh);
 	if (!HeapTupleIsValid(htup))
 		elog(ERROR, "cache lookup failed for statistics object %u", stxoid);
 

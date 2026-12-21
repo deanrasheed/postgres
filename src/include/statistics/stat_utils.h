@@ -15,6 +15,8 @@
 
 #include "access/attnum.h"
 #include "fmgr.h"
+#include "utils/relcache.h"
+#include "utils/syscache.h"
 
 /* avoid including primnodes.h here */
 typedef struct RangeVar RangeVar;
@@ -37,7 +39,6 @@ extern bool stats_check_arg_pair(FunctionCallInfo fcinfo,
 								 struct StatsArgInfo *arginfo,
 								 int argnum1, int argnum2);
 
-extern void stats_reject_global_temp(Oid reloid);
 extern void RangeVarCallbackForStats(const RangeVar *relation,
 									 Oid relId, Oid oldRelId, void *arg);
 
@@ -66,5 +67,10 @@ extern bool statatt_get_range_type(TypeCacheEntry *basetypcache,
 								   Oid *rangetypid);
 
 extern bool statatt_check_bounds_histogram(Datum arrayval);
+
+extern Relation open_pg_statistic(Oid relid, bool will_store,
+								  SysCacheIdentifier *cacheId);
+extern Relation open_pg_statistic_ext_data(Oid relid, bool will_store,
+										   SysCacheIdentifier *cacheId);
 
 #endif							/* STATS_UTILS_H */

@@ -26,6 +26,7 @@
 #include "access/transam.h"
 #include "access/xlog.h"
 #include "catalog/catalog.h"
+#include "catalog/global_temp.h"
 #include "catalog/heap.h"
 #include "catalog/index.h"
 #include "catalog/pg_am.h"
@@ -1660,15 +1661,14 @@ get_relation_constraints(PlannerInfo *root,
  * The result is stored in stainfos list.
  */
 static void
-get_relation_statistics_worker(List **stainfos, RelOptInfo *rel,
+get_relation_statistics_worker(Oid relid, List **stainfos, RelOptInfo *rel,
 							   Oid statOid, bool inh,
 							   Bitmapset *keys, List *exprs)
 {
 	Form_pg_statistic_ext_data dataForm;
 	HeapTuple	dtup;
 
-	dtup = SearchSysCache2(STATEXTDATASTXOID,
-						   ObjectIdGetDatum(statOid), BoolGetDatum(inh));
+	dtup = get_ext_stats_data_tuple(relid, statOid, inh);
 	if (!HeapTupleIsValid(dtup))
 		return;
 
@@ -1832,9 +1832,11 @@ get_relation_statistics(PlannerInfo *root, RelOptInfo *rel,
 
 		/* extract statistics for possible values of stxdinherit flag */
 
-		get_relation_statistics_worker(&stainfos, rel, statOid, true, keys, exprs);
+		get_relation_statistics_worker(RelationGetRelid(relation), &stainfos,
+									   rel, statOid, true, keys, exprs);
 
-		get_relation_statistics_worker(&stainfos, rel, statOid, false, keys, exprs);
+		get_relation_statistics_worker(RelationGetRelid(relation), &stainfos,
+									   rel, statOid, false, keys, exprs);
 
 		ReleaseSysCache(htup);
 		bms_free(keys);
