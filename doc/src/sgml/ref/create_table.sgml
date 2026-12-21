@@ -2179,8 +2179,7 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
      The following are not yet supported for global temporary tables:
      <command>ALTER TABLE</command> forms that rewrite the table (such as
      changing a column's data type), <command>ALTER TABLE ... SET
-     TABLESPACE</command>, <xref linkend="sql-truncate"/>,
-     <xref linkend="sql-repack"/>, <xref linkend="sql-cluster"/>,
+     TABLESPACE</command>, <xref linkend="sql-repack"/>, <xref linkend="sql-cluster"/>,
      <command>VACUUM FULL</command>, identity and serial columns, and
      global temporary sequences.  <xref linkend="sql-analyze"/> collects
      only table-level statistics (the row count and number of pages) for
