@@ -75,6 +75,13 @@ foreach my $header (@ARGV)
 	{
 		push @catnames, $catname;
 		$catalogs{$catname} = $catalog;
+
+		# A global temporary catalog cannot be mapped, so it can be neither
+		# shared nor bootstrapped
+		die "catalog $catname cannot be both global temporary and "
+		  . "shared or bootstrap\n"
+		  if $catalog->{global_temp_relation}
+		  && ($catalog->{shared_relation} || $catalog->{bootstrap});
 	}
 
 	# While checking for duplicated OIDs, we ignore the pg_class OID and
@@ -174,6 +181,8 @@ foreach my $header (@ARGV)
 			index_oid_macro => $index->{index_oid_macro},
 			key => $key,
 			nbuckets => $syscache->{syscache_nbuckets},
+			table_is_global_temp =>
+			  $catalogs{$tblname}->{global_temp_relation} ? 1 : 0,
 		};
 
 		$syscache_catalogs{$catname} = 1;
@@ -518,6 +527,7 @@ EOM
 	# .bki CREATE command for this catalog
 	print $bki "create $catname $catalog->{relation_oid}"
 	  . $catalog->{shared_relation}
+	  . $catalog->{global_temp_relation}
 	  . $catalog->{bootstrap}
 	  . $catalog->{rowtype_oid_clause};
 
@@ -798,7 +808,18 @@ print_boilerplate($syscache_ids_fh, "syscache_ids.h", "SysCache identifiers");
 print $syscache_ids_fh "#ifndef SYSCACHE_IDS_H
 #define SYSCACHE_IDS_H
 
-typedef enum SysCacheIdentifier
+";
+
+# The macros for global temporary catalogs below need their OID macros
+my @global_temp_catnames =
+  grep { $catalogs{$_}->{global_temp_relation} } sort keys %catalogs;
+foreach my $catname (@global_temp_catnames)
+{
+	print $syscache_ids_fh qq{#include "catalog/${catname}_d.h"\n};
+}
+print $syscache_ids_fh "\n" if @global_temp_catnames;
+
+print $syscache_ids_fh "typedef enum SysCacheIdentifier
 {
 \tSYSCACHEID_INVALID = -1,\n";
 
@@ -837,6 +858,35 @@ foreach my $syscache (sort keys %syscaches)
 
 print $syscache_ids_fh "} SysCacheIdentifier;\n";
 print $syscache_ids_fh "#define SysCacheSize ($last_syscache + 1)\n\n";
+
+# Macro to test if a catalog relation is a global temporary table or index
+my @global_temp_relids;
+foreach my $catname (@global_temp_catnames)
+{
+	my $catalog = $catalogs{$catname};
+
+	push @global_temp_relids, $catalog->{relation_oid_macro};
+	push @global_temp_relids, $_->{index_oid_macro}
+	  foreach @{ $catalog->{indexing} };
+}
+print $syscache_ids_fh
+  "/* Is the specified catalog relation a global temporary table or index? */\n";
+print $syscache_ids_fh "#define IsGlobalTempCatalogRelation(relid) \\\n\t";
+print $syscache_ids_fh @global_temp_relids
+  ? "(" . join(" || \\\n\t ", map { "(relid) == $_" } @global_temp_relids) . ")"
+  : "false";
+print $syscache_ids_fh "\n\n";
+
+# Macro to test if a syscache's catalog table is global temporary
+my @global_temp_syscaches =
+  grep { $syscaches{$_}{table_is_global_temp} } sort keys %syscaches;
+print $syscache_ids_fh
+  "/* Is the specified syscache's catalog a global temporary table? */\n";
+print $syscache_ids_fh "#define SysCacheTableIsGlobalTemp(cacheId) \\\n\t";
+print $syscache_ids_fh @global_temp_syscaches
+  ? "(" . join(" || \\\n\t ", map { "(cacheId) == $_" } @global_temp_syscaches) . ")"
+  : "false";
+print $syscache_ids_fh "\n\n";
 
 # Closing boilerplate for syscache_ids.h
 print $syscache_ids_fh "#endif\t\t\t\t\t\t\t/* SYSCACHE_IDS_H */\n";
