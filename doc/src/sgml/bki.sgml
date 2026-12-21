@@ -810,6 +810,7 @@ $ perl  rewrite_dat_with_prokind.pl  pg_proc.dat
      <replaceable class="parameter">tableoid</replaceable>
      <optional><literal>bootstrap</literal></optional>
      <optional><literal>shared_relation</literal></optional>
+     <optional><literal>global_temp_relation</literal></optional>
      <optional><literal>rowtype_oid</literal> <replaceable>oid</replaceable></optional>
      (<replaceable class="parameter">name1</replaceable> =
      <replaceable class="parameter">type1</replaceable>
@@ -862,6 +863,12 @@ $ perl  rewrite_dat_with_prokind.pl  pg_proc.dat
      <para>
       The table is created as shared if <literal>shared_relation</literal> is
       specified.
+      The table is created as a global temporary table if
+      <literal>global_temp_relation</literal> is specified.  Each session
+      then has its own private contents for the table, which start out
+      empty.  A global temporary catalog cannot also be
+      <literal>bootstrap</literal> or <literal>shared_relation</literal>,
+      since it cannot use the relation mapper.
       The table's row type OID (<structname>pg_type</structname> OID) can optionally
       be specified via the <literal>rowtype_oid</literal> clause; if not specified,
       an OID is automatically generated for it.  (The <literal>rowtype_oid</literal>
