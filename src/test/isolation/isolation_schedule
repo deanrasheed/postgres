@@ -146,4 +146,5 @@ test: global-temp
 test: global-temp-ddl
 test: global-temp-index
 test: global-temp-rewrite
+test: global-temp-sequence
 test: vacuum-global-temp
