@@ -2307,9 +2307,12 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 		AccessExclusiveLock : ShareUpdateExclusiveLock;
 
 	/*
-	 * VACUUM FULL is not supported for global temporary tables (see below),
-	 * so don't take AccessExclusiveLock on them, which would needlessly block
-	 * other sessions.
+	 * VACUUM FULL of a global temporary table only rewrites this session's
+	 * storage, so it only needs ShareUpdateExclusiveLock (see
+	 * RepackLockLevel()), and taking AccessExclusiveLock would needlessly
+	 * block other sessions.  The lock mode is chosen before locking the
+	 * relation, which is safe because a relation's persistence can never
+	 * change to or from global temporary.
 	 */
 	if (lmode == AccessExclusiveLock && OidIsValid(relid))
 	{
@@ -2338,24 +2341,6 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 
 	if (RelationIsGlobalTemp(rel))
 	{
-		/*
-		 * VACUUM FULL is not supported for global temporary relations yet.
-		 * Skip them, with a warning if the relation was explicitly named.
-		 */
-		if (params.options & VACOPT_FULL)
-		{
-			if (relation != NULL)
-				ereport(WARNING,
-						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("skipping \"%s\" --- VACUUM FULL is not supported for global temporary tables",
-							   RelationGetRelationName(rel)));
-			relation_close(rel, lmode);
-			PopActiveSnapshot();
-			CommitTransactionCommand();
-			/* It's OK to proceed with ANALYZE on this table */
-			return true;
-		}
-
 		/*
 		 * Silently ignore global temporary relations that have no data in
 		 * this session.  Trying to vacuum these would fail, since they have

@@ -96,8 +96,12 @@ CLUSTER [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
    </para>
 
    <para>
-    <command>CLUSTER</command> is not currently supported for global
-    temporary tables.
+    <command>CLUSTER</command> of a global temporary table only rewrites the
+    current session's data, and only acquires a <literal>SHARE UPDATE
+    EXCLUSIVE</literal> lock on the table, as described for <xref
+    linkend="sql-repack"/>.  However, marking an index as clustered affects
+    all sessions.  When processing all tables, global temporary tables that
+    have no data in the current session are skipped.
    </para>
 
    <para>

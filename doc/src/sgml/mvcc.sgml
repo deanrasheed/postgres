@@ -1004,7 +1004,9 @@ ERROR:  could not serialize access due to read/write dependencies among transact
         </para>
 
         <para>
-         Acquired by <command>VACUUM</command> (without <option>FULL</option>),
+         Acquired by <command>VACUUM</command> (without <option>FULL</option>,
+         except on a global temporary table), <command>REPACK</command> and
+         <command>CLUSTER</command> on a global temporary table,
          <command>ANALYZE</command>, <command>CREATE INDEX CONCURRENTLY</command>,
          <command>CREATE STATISTICS</command>, <command>COMMENT ON</command>,
          <command>REINDEX CONCURRENTLY</command>,
@@ -1104,6 +1106,9 @@ ERROR:  could not serialize access due to read/write dependencies among transact
          <command>REPACK</command> also acquires this lock mode.  When run
          with <option>CONCURRENTLY</option>, <command>REPACK</command> acquires
          it only while swapping the table and index files.
+         On a global temporary table, <command>CLUSTER</command>,
+         <command>VACUUM FULL</command>, and <command>REPACK</command> only
+         acquire a <literal>SHARE UPDATE EXCLUSIVE</literal> lock.
          Many forms of <command>ALTER INDEX</command> and
          <command>ALTER TABLE</command> also acquire
          a lock at this level. This is also the default lock mode for

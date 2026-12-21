@@ -161,7 +161,8 @@ static DecodingWorker *decoding_worker = NULL;
  */
 volatile sig_atomic_t RepackMessagePending = false;
 
-static LOCKMODE RepackLockLevel(bool concurrent);
+static LOCKMODE RepackLockLevel(bool concurrent, bool global_temp);
+static LOCKMODE RepackLockLevelForRelid(Oid relid, bool concurrent);
 static bool cluster_rel_recheck(RepackCommand cmd, Relation OldHeap,
 								Oid indexOid, Oid userid, LOCKMODE lmode,
 								int options);
@@ -170,6 +171,11 @@ static void check_concurrent_repack_requirements(Relation rel,
 static void check_index_requirements(Relation rel, RepackCommand cmd);
 static void rebuild_relation(Relation OldHeap, Relation index, bool verbose,
 							 Oid ident_idx);
+static void swap_global_temp_relation_files(Oid r1, Oid r2,
+											bool swap_toast_by_content,
+											bool is_internal,
+											TransactionId frozenXid,
+											MultiXactId cutoffMulti);
 static void copy_table_data(Relation NewHeap, Relation OldHeap, Relation OldIndex,
 							Snapshot snapshot,
 							bool verbose,
@@ -219,7 +225,6 @@ static void copy_index_constraints(Relation old_index, Oid new_index_id,
 								   Oid new_heap_id);
 static void copy_attribute_defaults(Oid old_heap_oid, Oid new_heap_oid);
 static Relation process_single_relation(RepackStmt *stmt,
-										LOCKMODE lockmode,
 										bool isTopLevel,
 										ClusterParams *params);
 static Oid	determine_clustered_index(Relation rel, bool usingindex,
@@ -264,7 +269,6 @@ ExecRepack(ParseState *pstate, RepackStmt *stmt, bool isTopLevel)
 	ClusterParams params = {0};
 	Relation	rel = NULL;
 	MemoryContext repack_context;
-	LOCKMODE	lockmode;
 	List	   *rtcs;
 	bool		verbose = false;
 	bool		analyze = false;
@@ -308,9 +312,6 @@ ExecRepack(ParseState *pstate, RepackStmt *stmt, bool isTopLevel)
 		(analyze ? CLUOPT_ANALYZE : 0) |
 		(concurrently ? CLUOPT_CONCURRENT : 0);
 
-	/* Determine the lock mode to use. */
-	lockmode = RepackLockLevel((params.options & CLUOPT_CONCURRENT) != 0);
-
 	if ((params.options & CLUOPT_CONCURRENT) != 0)
 	{
 		/*
@@ -343,7 +344,7 @@ ExecRepack(ParseState *pstate, RepackStmt *stmt, bool isTopLevel)
 	 */
 	if (stmt->relation != NULL)
 	{
-		rel = process_single_relation(stmt, lockmode, isTopLevel, &params);
+		rel = process_single_relation(stmt, isTopLevel, &params);
 		if (rel == NULL)
 			return;				/* all done */
 	}
@@ -429,13 +430,19 @@ ExecRepack(ParseState *pstate, RepackStmt *stmt, bool isTopLevel)
 	Assert(rel == NULL);
 	foreach_ptr(RelToCluster, rtc, rtcs)
 	{
+		LOCKMODE	lockmode;
+
 		/* Start a new transaction for each relation. */
 		StartTransactionCommand();
 
 		/*
 		 * Open the target table.  It may have been dropped or replaced with
-		 * something different, in which case silently skip it.
+		 * something different, in which case silently skip it.  The lock mode
+		 * depends on the table's persistence, which can never change to or
+		 * from global temporary, so it is safe to choose it before taking the
+		 * lock.
 		 */
+		lockmode = RepackLockLevelForRelid(rtc->tableOid, false);
 		rel = try_relation_open(rtc->tableOid, lockmode);
 		if (rel == NULL)
 		{
@@ -474,14 +481,46 @@ ExecRepack(ParseState *pstate, RepackStmt *stmt, bool isTopLevel)
  * grab ShareUpdateExclusiveLock (just like VACUUM) for most of the
  * processing and only acquire AccessExclusiveLock at the end, to swap the
  * relation -- supposedly for a short time.
+ *
+ * A global temporary table is an exception: rewriting it only replaces this
+ * session's storage, and only changes session-local values in pg_class, so
+ * other sessions can continue to read and write their own data in the table.
+ * Therefore, we only take ShareUpdateExclusiveLock (just like VACUUM)
+ * throughout.  That still conflicts with any schema change by another
+ * session, and it is self-conflicting, so another session cannot rewrite the
+ * table (and create a transient table with the same name) at the same time,
+ * or change which index it is clustered on.  (The concurrent case doesn't
+ * apply to global temporary tables.)
  */
 static LOCKMODE
-RepackLockLevel(bool concurrent)
+RepackLockLevel(bool concurrent, bool global_temp)
 {
-	if (concurrent)
+	if (concurrent || global_temp)
 		return ShareUpdateExclusiveLock;
 	else
 		return AccessExclusiveLock;
+}
+
+/*
+ * Get the lock mode to use for a relation that we have not yet locked.  If
+ * the relation no longer exists, AccessExclusiveLock is returned, unless in
+ * the concurrent case, so that any error is reported as usual.
+ */
+static LOCKMODE
+RepackLockLevelForRelid(Oid relid, bool concurrent)
+{
+	bool		global_temp = false;
+	HeapTuple	tuple;
+
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tuple))
+	{
+		global_temp = ((Form_pg_class) GETSTRUCT(tuple))->relpersistence ==
+			RELPERSISTENCE_GLOBAL_TEMP;
+		ReleaseSysCache(tuple);
+	}
+
+	return RepackLockLevel(concurrent, global_temp);
 }
 
 /*
@@ -529,7 +568,7 @@ cluster_rel(RepackCommand cmd, Relation OldHeap, Oid indexOid,
 	const int64 progress_values[] = {cmd, indexOid};
 
 	/* Determine the lock mode to use. */
-	lmode = RepackLockLevel(concurrent);
+	lmode = RepackLockLevel(concurrent, RelationIsGlobalTemp(OldHeap));
 
 	/*
 	 * Check some preconditions in the concurrent case.  This also obtains the
@@ -616,17 +655,6 @@ cluster_rel(RepackCommand cmd, Relation OldHeap, Oid indexOid,
 		/*- translator: first %s is name of a SQL command, eg. REPACK */
 				errmsg("cannot execute %s on temporary tables of other sessions",
 					   RepackCommandAsString(cmd)));
-
-	/*
-	 * Rewriting global temporary tables is not supported yet.
-	 */
-	if (RelationIsGlobalTemp(OldHeap))
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-		/*- translator: first %s is name of a SQL command, eg. REPACK */
-				errmsg("cannot execute %s on global temporary table \"%s\"",
-					   RepackCommandAsString(cmd),
-					   RelationGetRelationName(OldHeap)));
 
 	/*
 	 * Also check for active uses of the relation in the current transaction,
@@ -947,6 +975,14 @@ check_index_requirements(Relation rel, RepackCommand cmd)
 
 	initStringInfo(&dest);
 
+	/*
+	 * Note that the leaf indexes of a global temporary table are always valid
+	 * in pg_index, so this doesn't complain about an index that is only
+	 * invalid in this session (because another session created it while this
+	 * session had data in the table).  Such an index is simply rebuilt,
+	 * making it valid in this session.
+	 */
+
 	/* Prepare to scan pg_index for entries having indrelid = this rel. */
 	ScanKeyInit(&skey,
 				Anum_pg_index_indrelid,
@@ -1124,10 +1160,12 @@ check_concurrent_repack_requirements(Relation rel, Oid *ident_idx_p)
  *
  * On entry, heap and index (if one is given) must be open, and the
  * appropriate lock held on them -- AccessExclusiveLock for exclusive
- * processing and ShareUpdateExclusiveLock for concurrent processing.
+ * processing and ShareUpdateExclusiveLock for concurrent processing, or for
+ * a global temporary table (see RepackLockLevel()).
  *
- * On exit, they are closed, but still locked with AccessExclusiveLock.
- * (The function handles the lock upgrade if 'concurrent' is true.)
+ * On exit, they are closed, but still locked with AccessExclusiveLock (or
+ * ShareUpdateExclusiveLock, for a global temporary table).  (The function
+ * handles the lock upgrade if 'concurrent' is true.)
  */
 static void
 rebuild_relation(Relation OldHeap, Relation index, bool verbose,
@@ -1147,7 +1185,7 @@ rebuild_relation(Relation OldHeap, Relation index, bool verbose,
 #if USE_ASSERT_CHECKING
 	LOCKMODE	lmode;
 
-	lmode = RepackLockLevel(concurrent);
+	lmode = RepackLockLevel(concurrent, RelationIsGlobalTemp(OldHeap));
 
 	Assert(CheckRelationLockedByMe(OldHeap, lmode, false));
 	Assert(index == NULL || CheckRelationLockedByMe(index, lmode, false));
@@ -1426,6 +1464,7 @@ copy_table_data(Relation NewHeap, Relation OldHeap, Relation OldIndex,
 	Relation	relRelation;
 	HeapTuple	reltup;
 	Form_pg_class relform;
+	GtrInfo    *gtr_info;
 	TupleDesc	oldTupDesc PG_USED_FOR_ASSERTS_ONLY;
 	TupleDesc	newTupDesc PG_USED_FOR_ASSERTS_ONLY;
 	VacuumParams params;
@@ -1441,7 +1480,7 @@ copy_table_data(Relation NewHeap, Relation OldHeap, Relation OldIndex,
 	bool		concurrent = snapshot != NULL;
 	LOCKMODE	lmode;
 
-	lmode = RepackLockLevel(concurrent);
+	lmode = RepackLockLevel(concurrent, RelationIsGlobalTemp(OldHeap));
 
 	pg_rusage_init(&ru0);
 
@@ -1621,7 +1660,11 @@ copy_table_data(Relation NewHeap, Relation OldHeap, Relation OldIndex,
 					   tups_recently_dead,
 					   pg_rusage_show(&ru0))));
 
-	/* Update pg_class to reflect the correct values of pages and tuples. */
+	/*
+	 * Update pg_class to reflect the correct values of pages and tuples.  For
+	 * a global temporary table, update the new heap's session-local values
+	 * instead.
+	 */
 	relRelation = table_open(RelationRelationId, RowExclusiveLock);
 
 	reltup = SearchSysCacheCopy1(RELOID,
@@ -1631,11 +1674,19 @@ copy_table_data(Relation NewHeap, Relation OldHeap, Relation OldIndex,
 			 RelationGetRelid(NewHeap));
 	relform = (Form_pg_class) GETSTRUCT(reltup);
 
-	relform->relpages = num_pages;
-	relform->reltuples = num_tuples;
+	if (RelationIsGlobalTemp(NewHeap))
+		gtr_info = GetGlobalTempRelationInfoForUpdate(RelationGetRelid(NewHeap));
+	else
+		gtr_info = NULL;
 
-	/* Don't update the stats for pg_class.  See swap_relation_files. */
-	if (RelationGetRelid(OldHeap) != RelationRelationId)
+	SetEffective_relpages(relform, gtr_info, num_pages, NULL, NULL);
+	SetEffective_reltuples(relform, gtr_info, num_tuples, NULL, NULL);
+
+	/*
+	 * Don't update the stats for pg_class (see swap_relation_files), or for a
+	 * global temporary table.
+	 */
+	if (RelationGetRelid(OldHeap) != RelationRelationId && gtr_info == NULL)
 		CatalogTupleUpdate(relRelation, &reltup->t_self, reltup);
 	else
 		CacheInvalidateRelcacheByTuple(reltup);
@@ -2053,6 +2104,198 @@ swap_relation_files(Oid r1, Oid r2, bool target_is_pg_class,
 }
 
 /*
+ * Swap the session-local storage of two global temporary relations.
+ *
+ * This is the global temporary relation equivalent of swap_relation_files().
+ * Only this session's storage is swapped, so only the session-local values of
+ * relfilenode and reltablespace are swapped, and neither pg_class row is
+ * updated.  Other sessions continue to use their own storage for r1.  The
+ * session-local size statistics are swapped too, and r1's session-local
+ * relfrozenxid and relminmxid are set to frozenXid and cutoffMulti.
+ *
+ * Anything else that swap_relation_files() might change in pg_class must not
+ * differ: the relations must both be global temporary, with the same access
+ * method, and if they have toast tables, they must be swapped by content.
+ * (make_new_heap() always gives the transient table a toast table if a
+ * global temporary table has one, so that is always possible.)
+ */
+static void
+swap_global_temp_relation_files(Oid r1, Oid r2,
+								bool swap_toast_by_content,
+								bool is_internal,
+								TransactionId frozenXid,
+								MultiXactId cutoffMulti)
+{
+	HeapTuple	reltup1,
+				reltup2;
+	Form_pg_class relform1,
+				relform2;
+	GtrInfo    *gtr_info1,
+			   *gtr_info2;
+	RelFileLocator rlocator2;
+	Relation	rel1,
+				rel2;
+	Oid			swaptemp;
+	int32		swap_int32;
+	float4		swap_float4;
+
+	reltup1 = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(r1));
+	if (!HeapTupleIsValid(reltup1))
+		elog(ERROR, "cache lookup failed for relation %u", r1);
+	relform1 = (Form_pg_class) GETSTRUCT(reltup1);
+
+	reltup2 = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(r2));
+	if (!HeapTupleIsValid(reltup2))
+		elog(ERROR, "cache lookup failed for relation %u", r2);
+	relform2 = (Form_pg_class) GETSTRUCT(reltup2);
+
+	/* These are non-user-facing backstops; see comments above */
+	if (relform1->relpersistence != RELPERSISTENCE_GLOBAL_TEMP ||
+		relform2->relpersistence != RELPERSISTENCE_GLOBAL_TEMP)
+		elog(ERROR, "cannot change persistence of global temporary relation \"%s\"",
+			 NameStr(relform1->relname));
+	if (relform1->relam != relform2->relam)
+		elog(ERROR, "cannot change access method of global temporary relation \"%s\"",
+			 NameStr(relform1->relname));
+	if (!swap_toast_by_content &&
+		(relform1->reltoastrelid || relform2->reltoastrelid))
+		elog(ERROR, "cannot swap toast by links for global temporary relation \"%s\"",
+			 NameStr(relform1->relname));
+
+	/*
+	 * Make sure that both relations are initialized in this session.  They
+	 * might not have been used yet, e.g., if this session has never stored
+	 * any values in the TOAST table.
+	 */
+	relation_close(relation_open(r1, NoLock), NoLock);
+	relation_close(relation_open(r2, NoLock), NoLock);
+
+	gtr_info1 = GetGlobalTempRelationInfoForUpdate(r1);
+	gtr_info2 = GetGlobalTempRelationInfoForUpdate(r2);
+
+	/* Remember the location of r2's storage, which r1 is taking over */
+	rlocator2.spcOid = OidIsValid(gtr_info2->reltablespace) ?
+		gtr_info2->reltablespace : MyDatabaseTableSpace;
+	rlocator2.dbOid = MyDatabaseId;
+	rlocator2.relNumber = gtr_info2->relfilenode;
+
+	/* Swap the session-local relfilenodes and reltablespaces */
+	swaptemp = gtr_info1->relfilenode;
+	gtr_info1->relfilenode = gtr_info2->relfilenode;
+	gtr_info2->relfilenode = swaptemp;
+
+	swaptemp = gtr_info1->reltablespace;
+	gtr_info1->reltablespace = gtr_info2->reltablespace;
+	gtr_info2->reltablespace = swaptemp;
+
+	/* Set rel1's frozen Xid and minimum MultiXid */
+	if (relform1->relkind != RELKIND_INDEX)
+	{
+		Assert(!TransactionIdIsValid(frozenXid) ||
+			   TransactionIdIsNormal(frozenXid));
+		gtr_info1->relfrozenxid = frozenXid;
+		gtr_info1->relminmxid = cutoffMulti;
+	}
+
+	/* Swap size statistics too, since new rel has freshly-updated stats */
+	swap_int32 = gtr_info1->relpages;
+	gtr_info1->relpages = gtr_info2->relpages;
+	gtr_info2->relpages = swap_int32;
+
+	swap_float4 = gtr_info1->reltuples;
+	gtr_info1->reltuples = gtr_info2->reltuples;
+	gtr_info2->reltuples = swap_float4;
+
+	swap_int32 = gtr_info1->relallvisible;
+	gtr_info1->relallvisible = gtr_info2->relallvisible;
+	gtr_info2->relallvisible = swap_int32;
+
+	swap_int32 = gtr_info1->relallfrozen;
+	gtr_info1->relallfrozen = gtr_info2->relallfrozen;
+	gtr_info2->relallfrozen = swap_int32;
+
+	/*
+	 * r1's new storage was created for r2, so it must now be recorded as
+	 * belonging to r1.  Otherwise, it would be deleted when r2 is dropped.
+	 * r1's old storage (now used by r2) remains recorded as belonging to r1,
+	 * so that, as with TRUNCATE, it is r1 that is reinitialized at the end of
+	 * the transaction, if r1's old storage is dropped on commit or its new
+	 * storage is dropped on rollback.
+	 */
+	ReassignGlobalTempRelationStorage(rlocator2, r1);
+
+	/*
+	 * Recognize that rel1's relfilenumber (swapped from rel2) is new in this
+	 * subtransaction.  The rel2 storage (swapped from rel1) may or may not be
+	 * new.
+	 */
+	rel1 = relation_open(r1, NoLock);
+	rel2 = relation_open(r2, NoLock);
+	rel2->rd_createSubid = rel1->rd_createSubid;
+	rel2->rd_newRelfilelocatorSubid = rel1->rd_newRelfilelocatorSubid;
+	rel2->rd_firstRelfilelocatorSubid = rel1->rd_firstRelfilelocatorSubid;
+	RelationAssumeNewRelfilelocator(rel1);
+	relation_close(rel1, NoLock);
+	relation_close(rel2, NoLock);
+
+	/* No pg_class update, but we still need relcache invals */
+	CacheInvalidateRelcacheByTuple(reltup1);
+	CacheInvalidateRelcacheByTuple(reltup2);
+
+	/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
+	UpdateGlobalTempFrozenXids(false);
+
+	/*
+	 * Post alter hook for modified relations. The change to r2 is always
+	 * internal, but r1 depends on the invocation context.
+	 */
+	InvokeObjectPostAlterHookArg(RelationRelationId, r1, 0,
+								 InvalidOid, is_internal);
+	InvokeObjectPostAlterHookArg(RelationRelationId, r2, 0,
+								 InvalidOid, true);
+
+	/* Recursively swap the contents of the toast tables, if any */
+	if (relform1->reltoastrelid || relform2->reltoastrelid)
+	{
+		if (!relform1->reltoastrelid || !relform2->reltoastrelid)
+			elog(ERROR, "cannot swap toast files by content when there's only one");
+
+		swap_global_temp_relation_files(relform1->reltoastrelid,
+										relform2->reltoastrelid,
+										swap_toast_by_content,
+										is_internal,
+										frozenXid,
+										cutoffMulti);
+	}
+
+	/*
+	 * If we're swapping two toast tables, do the same for their valid index.
+	 * RowExclusiveLock is enough for r1's index, since the caller holds a
+	 * lock on r1 that conflicts with any schema change by another session.
+	 */
+	if (relform1->relkind == RELKIND_TOASTVALUE &&
+		relform2->relkind == RELKIND_TOASTVALUE)
+	{
+		Oid			toastIndex1,
+					toastIndex2;
+
+		/* Get valid index for each relation */
+		toastIndex1 = toast_get_valid_index(r1, RowExclusiveLock);
+		toastIndex2 = toast_get_valid_index(r2, AccessExclusiveLock);
+
+		swap_global_temp_relation_files(toastIndex1,
+										toastIndex2,
+										swap_toast_by_content,
+										is_internal,
+										InvalidTransactionId,
+										InvalidMultiXactId);
+	}
+
+	heap_freetuple(reltup1);
+	heap_freetuple(reltup2);
+}
+
+/*
  * Remove the transient table that was built by make_new_heap, and finish
  * cleaning up (including rebuilding all indexes on the old heap).
  */
@@ -2082,10 +2325,15 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
 	 * Swap the contents of the heap relations (including any toast tables).
 	 * Also set old heap's relfrozenxid to frozenXid.
 	 */
-	swap_relation_files(OIDOldHeap, OIDNewHeap,
-						(OIDOldHeap == RelationRelationId),
-						swap_toast_by_content, is_internal,
-						frozenXid, cutoffMulti, mapped_tables);
+	if (newrelpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		swap_global_temp_relation_files(OIDOldHeap, OIDNewHeap,
+										swap_toast_by_content, is_internal,
+										frozenXid, cutoffMulti);
+	else
+		swap_relation_files(OIDOldHeap, OIDNewHeap,
+							(OIDOldHeap == RelationRelationId),
+							swap_toast_by_content, is_internal,
+							frozenXid, cutoffMulti, mapped_tables);
 
 	/*
 	 * If it's a system catalog, queue a sinval message to flush all catcaches
@@ -2128,6 +2376,15 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
 			reindex_flags |= REINDEX_REL_FORCE_INDEXES_UNLOGGED;
 		else if (newrelpersistence == RELPERSISTENCE_PERMANENT)
 			reindex_flags |= REINDEX_REL_FORCE_INDEXES_PERMANENT;
+
+		/*
+		 * For a global temporary table, the caller might only hold
+		 * ShareUpdateExclusiveLock on it (see RepackLockLevel()), and
+		 * rebuilding the indexes must not take a lock that conflicts with
+		 * other sessions using the table.
+		 */
+		if (newrelpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+			reindex_params.options |= REINDEXOPT_GLOBAL_TEMP_ROWEXCL;
 
 		/* Report that we are now reindexing relations */
 		pgstat_progress_update_param(PROGRESS_REPACK_PHASE,
@@ -2254,8 +2511,13 @@ finish_heap_swap(Oid OIDOldHeap, Oid OIDNewHeap,
 		relation_close(newrel, NoLock);
 	}
 
-	/* if it's not a catalog table, clear any missing attribute settings */
-	if (!is_system_catalog)
+	/*
+	 * If it's not a catalog table, clear any missing attribute settings.
+	 * Don't do this for a global temporary table, since other sessions'
+	 * storage may still have rows that need them.
+	 */
+	if (!is_system_catalog &&
+		newrelpersistence != RELPERSISTENCE_GLOBAL_TEMP)
 	{
 		Relation	newrel;
 
@@ -2325,8 +2587,9 @@ get_tables_to_repack(RepackCommand cmd, bool usingindex, MemoryContext permcxt)
 				!isTempOrTempToastNamespace(relnamespace))
 				continue;
 
-			/* Skip global temporary relations (not supported yet) */
-			if (relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+			/* Skip global temporary relations with no data in this session */
+			if (relpersistence == RELPERSISTENCE_GLOBAL_TEMP &&
+				!GlobalTempRelationHasData(index->indrelid))
 				continue;
 
 			/* noisily skip rels which the user can't process */
@@ -2366,8 +2629,9 @@ get_tables_to_repack(RepackCommand cmd, bool usingindex, MemoryContext permcxt)
 				!isTempOrTempToastNamespace(class->relnamespace))
 				continue;
 
-			/* Skip global temporary relations (not supported yet) */
-			if (class->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+			/* Skip global temporary relations with no data in this session */
+			if (class->relpersistence == RELPERSISTENCE_GLOBAL_TEMP &&
+				!GlobalTempRelationHasData(class->oid))
 				continue;
 
 			/* noisily skip rels which the user can't process */
@@ -2410,9 +2674,10 @@ get_tables_to_repack_partitioned(RepackStmt *stmt, Relation rel,
 	bool		rel_is_index;
 	List	   *inhoids;
 	List	   *rtcs = NIL;
+	LOCKMODE	lmode = RepackLockLevel(false, RelationIsGlobalTemp(rel));
 
 	Assert(rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE);
-	Assert(CheckRelationLockedByMe(rel, AccessExclusiveLock, false));
+	Assert(CheckRelationLockedByMe(rel, lmode, false));
 
 	/*
 	 * We find the list of tables by looking for inheritors.  If USING INDEX
@@ -2447,7 +2712,7 @@ get_tables_to_repack_partitioned(RepackStmt *stmt, Relation rel,
 										  stmt->indexname);
 		if (!OidIsValid(relid))
 			elog(ERROR, "unable to determine index to cluster on");
-		check_index_is_clusterable(rel, relid, AccessExclusiveLock);
+		check_index_is_clusterable(rel, relid, lmode);
 
 		rel_is_index = true;
 	}
@@ -2553,7 +2818,7 @@ get_tables_to_repack_partitioned(RepackStmt *stmt, Relation rel,
 	}
 
 	/* close parent relation, releasing lock on it */
-	table_close(rel, AccessExclusiveLock);
+	table_close(rel, lmode);
 
 	return rtcs;
 }
@@ -2625,11 +2890,13 @@ repack_is_permitted_for_relation(RepackCommand cmd, Oid relid, Oid userid,
  * case, if an index name is given, it's up to the caller to resolve it.
  */
 static Relation
-process_single_relation(RepackStmt *stmt, LOCKMODE lockmode, bool isTopLevel,
+process_single_relation(RepackStmt *stmt, bool isTopLevel,
 						ClusterParams *params)
 {
 	Relation	rel;
 	Oid			tableOid;
+	bool		concurrent = (params->options & CLUOPT_CONCURRENT) != 0;
+	LOCKMODE	lockmode;
 
 	Assert(stmt->relation != NULL);
 	Assert(stmt->command == REPACK_COMMAND_CLUSTER ||
@@ -2643,12 +2910,29 @@ process_single_relation(RepackStmt *stmt, LOCKMODE lockmode, bool isTopLevel,
 				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				errmsg("ANALYZE option must be specified when a column list is provided"));
 
-	/* Find, lock, and check permissions on the table. */
+	/*
+	 * Find, lock, and check permissions on the table.  The lock mode depends
+	 * on whether the table is global temporary (see RepackLockLevel()).  It
+	 * is chosen before locking the table, which is safe because a relation's
+	 * persistence can never change to or from global temporary.  If the name
+	 * refers to a different relation by the time it is locked (because of a
+	 * concurrent DROP/CREATE or RENAME), we also take the lock that it needs.
+	 */
+	tableOid = RangeVarGetRelid(stmt->relation->relation, NoLock, true);
+	lockmode = RepackLockLevelForRelid(tableOid, concurrent);
+
 	tableOid = RangeVarGetRelidExtended(stmt->relation->relation,
 										lockmode,
 										0,
 										RangeVarCallbackMaintainsTable,
 										NULL);
+
+	if (lockmode != RepackLockLevelForRelid(tableOid, concurrent))
+	{
+		lockmode = RepackLockLevelForRelid(tableOid, concurrent);
+		LockRelationOid(tableOid, lockmode);
+	}
+
 	rel = table_open(tableOid, NoLock);
 
 	/*

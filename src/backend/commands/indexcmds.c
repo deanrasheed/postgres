@@ -3493,14 +3493,6 @@ ReindexMultipleTables(const ReindexStmt *stmt, const ReindexParams *params)
 			!GlobalTempRelationHasData(relid))
 			continue;
 
-		/*
-		 * Skip global temporary tables, if TABLESPACE was requested (moving
-		 * them is not supported yet).
-		 */
-		if (OidIsValid(params->tablespaceOid) &&
-			classtuple->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
-			continue;
-
 		/* Skip global temporary tables, if CONCURRENTLY was requested */
 		if ((params->options & REINDEXOPT_CONCURRENTLY) != 0 &&
 			classtuple->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)

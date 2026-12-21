@@ -3820,11 +3820,11 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 	 *
 	 * If REINDEXOPT_GLOBAL_TEMP_ROWEXCL is specified, the caller is
 	 * rebuilding the indexes of a global temporary table after replacing its
-	 * storage in this session (TRUNCATE), and holds only RowExclusiveLock on
-	 * it.  That is sufficient, since only this session's storage is affected,
-	 * and it conflicts with any schema change by another session.  Taking a
-	 * stronger lock here would block (or deadlock against) other sessions
-	 * using the table.
+	 * storage in this session (TRUNCATE, REPACK, CLUSTER, or VACUUM FULL),
+	 * and may hold only RowExclusiveLock on it.  That is sufficient, since
+	 * only this session's storage is affected, and it conflicts with any
+	 * schema change by another session.  Taking a stronger lock here would
+	 * block (or deadlock against) other sessions using the table.
 	 */
 	heapId = IndexGetRelation(indexId,
 							  (params->options & REINDEXOPT_MISSING_OK) != 0);
@@ -3966,15 +3966,6 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot move system relation \"%s\"",
 						RelationGetRelationName(iRel))));
-
-	/* Moving global temporary relations is not supported yet */
-	if (OidIsValid(params->tablespaceOid) &&
-		RelationIsGlobalTemp(iRel) &&
-		CheckRelationTableSpaceMove(iRel, params->tablespaceOid))
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot change tablespace of global temporary relation \"%s\"",
-					   RelationGetRelationName(iRel)));
 
 	/* Check if the tablespace of this index needs to be changed */
 	if (OidIsValid(params->tablespaceOid) &&

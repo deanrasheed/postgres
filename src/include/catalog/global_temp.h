@@ -77,6 +77,8 @@ extern void TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 										   ProcNumber backend, bool create);
 extern void SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 												 bool is_nonempty);
+extern void ReassignGlobalTempRelationStorage(RelFileLocator rlocator,
+											  Oid newRelid);
 extern void TransferGlobalTempRelationStorage(RelFileLocator rlocator,
 											  Oid newRelid);
 extern void InitGlobalTempRelation(Relation relation);
