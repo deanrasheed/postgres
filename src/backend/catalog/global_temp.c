@@ -54,12 +54,10 @@
  * tablespace to prevent the tablespace from being dropped.
  *
  * Lock ordering: InitGlobalTempRelation() runs inside the relcache, when a
- * relation is first opened.  For an index, it opens the index's table with
- * AccessShareLock to check whether it is empty, which reverses the usual
- * table-then-index lock order.  This only matters against a session holding
- * AccessExclusiveLock on the table that then waits for a lock on the index
- * (e.g., DROP TABLE racing pg_relation_size() on the index), so the risk of
- * deadlock is small, and the deadlock detector will resolve it if it occurs.
+ * relation is first opened, under whatever lock the caller holds on it.  It
+ * never opens or locks any other relation (for an index, it checks whether
+ * the index's table has data using this session's storage records, rather
+ * than opening the table), so it cannot introduce any lock-order problems.
  *
  * Copyright (c) 2026, PostgreSQL Global Development Group
  *
@@ -1211,6 +1209,7 @@ SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 	}
 }
 
+static bool gtr_heap_has_data(Oid heapId);
 static bool gtr_any_leaf_index_invalid(Oid indexId);
 
 /*
@@ -1319,23 +1318,19 @@ InitGlobalTempRelation(Relation relation)
 		 * not ready for inserts.  The user will need to do a REINDEX to
 		 * populate the index.
 		 *
-		 * Note that this check for a non-empty table, using the block count,
-		 * might give a false positive, if the table contains deleted tuples,
-		 * which would force an unnecessary reindex, but it doesn't seem worth
-		 * the effort to do a more thorough check.
+		 * Note that this check for a non-empty table, using the state of its
+		 * storage in this session, might give a false positive, if the table
+		 * contains deleted tuples, which would force an unnecessary reindex,
+		 * but it doesn't seem worth the effort to do a more thorough check.
+		 * We deliberately don't open the table here, since that would mean
+		 * locking it while holding a lock on the index, reversing the usual
+		 * table-then-index lock order.
 		 */
 		if (relation->rd_rel->relkind == RELKIND_INDEX)
 		{
-			Relation	heapRelation;
-			BlockNumber nblocks;
-
 			relation->rd_indam->ambuildempty(relation, MAIN_FORKNUM);
 
-			heapRelation = table_open(relation->rd_index->indrelid, AccessShareLock);
-			nblocks = RelationGetNumberOfBlocks(heapRelation);
-			table_close(heapRelation, AccessShareLock);
-
-			if (nblocks > 0)
+			if (gtr_heap_has_data(relation->rd_index->indrelid))
 			{
 				relation->rd_index->indisvalid = false;
 				relation->rd_index->indisready = false;
@@ -1405,6 +1400,23 @@ GlobalTempIndexValidityChanged(Oid indexId)
 }
 
 /*
+ * gtr_heap_has_data
+ *
+ *	Test whether a global temporary table currently has non-empty storage in
+ *	this session, without opening it.  A table that hasn't been initialized
+ *	in this session has no storage, and so no data.
+ */
+static bool
+gtr_heap_has_data(Oid heapId)
+{
+	GtrEntry   *heap_entry = FIND_GTR_ENTRY(heapId);
+
+	return (heap_entry != NULL &&
+			heap_entry->dropped_subid == InvalidSubTransactionId &&
+			gtr_storage_has_data(heap_entry));
+}
+
+/*
  * gtr_any_leaf_index_invalid
  *
  *	Test whether any leaf index under a global temporary partitioned index is
@@ -1421,8 +1433,6 @@ gtr_any_leaf_index_invalid(Oid indexId)
 	foreach_oid(childId, children)
 	{
 		GtrInfo    *gtr_info;
-		Oid			heapId;
-		GtrEntry   *heap_entry;
 
 		if (get_rel_relkind(childId) != RELKIND_INDEX)
 			continue;
@@ -1438,11 +1448,7 @@ gtr_any_leaf_index_invalid(Oid indexId)
 			continue;
 		}
 
-		heapId = IndexGetRelation(childId, false);
-		heap_entry = FIND_GTR_ENTRY(heapId);
-		if (heap_entry != NULL &&
-			heap_entry->dropped_subid == InvalidSubTransactionId &&
-			gtr_storage_has_data(heap_entry))
+		if (gtr_heap_has_data(IndexGetRelation(childId, false)))
 		{
 			result = true;
 			break;
