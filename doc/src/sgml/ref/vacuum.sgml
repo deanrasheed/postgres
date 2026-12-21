@@ -440,9 +440,9 @@ VACUUM [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <re
    <para>
     <command>VACUUM</command> only processes the current session's data in a
     global temporary table, and skips global temporary tables that have no
-    data in the current session.  <command>VACUUM FULL</command> is not
-    currently supported for global temporary tables, which are skipped (with
-    a warning, if named explicitly).
+    data in the current session.  For <command>VACUUM FULL</command> of a
+    global temporary table, only a <literal>SHARE UPDATE EXCLUSIVE</literal>
+    lock is acquired, as described for <xref linkend="sql-repack"/>.
    </para>
 
    <para>

@@ -1256,10 +1256,19 @@ TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 	}
 	else
 	{
-		/* Mark the storage as deleted in the current subtransaction */
+		/*
+		 * Mark the storage as deleted in the current subtransaction.
+		 *
+		 * If we have no record of the storage, it was never created, and
+		 * there is nothing to do.  This happens when REINDEX moves an index
+		 * to a new tablespace: reindex_index() explicitly drops the index's
+		 * old storage, and then RelationSetNewRelfilenumber() drops the
+		 * storage at the relation's new tablespace and old relfilenumber,
+		 * which doesn't exist.
+		 */
 		storage_entry = FIND_STORAGE_ENTRY(rlocator);
 		if (storage_entry == NULL)
-			elog(ERROR, "Storage not found for relation %u", relid);
+			return;
 
 		storage_entry->dropped_subid = GetCurrentSubTransactionId();
 	}
@@ -1303,18 +1312,29 @@ SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 /*
  * TransferGlobalTempRelationStorage
  *
- *	Transfer storage that was scheduled for deletion to a new relation.  This
- *	is needed when ALTER TABLE drops and recreates an index, but the new index
- *	reuses the storage of the old one, rather than being rebuilt.  The storage
- *	is no longer to be deleted, and must be recorded as belonging to the new
- *	index, otherwise it would be forgotten on commit, and the new index would
- *	be reinitialized as an empty index, when it is next opened.
+ *	Transfer the ownership of storage to a different relation.  This is needed
+ *	when:
+ *
+ *	- An operation such as REPACK rewrites a relation's contents by building a
+ *	  transient relation and then swapping its storage with the original
+ *	  relation.  The new storage must be recorded as belonging to the original
+ *	  relation, otherwise it would be deleted when the transient relation is
+ *	  dropped, and the original relation could not be reinitialized using it.
+ *	  The original storage is not transferred to the transient relation.
+ *	  Thus, as with TRUNCATE, both the old and new storage temporarily belong
+ *	  to the original relation, and the old storage is dropped on commit.
+ *
+ *	- ALTER TABLE drops and recreates an index, but the new index reuses the
+ *	  storage of the old one, rather than being rebuilt.  The storage, which
+ *	  was scheduled for deletion, is no longer to be deleted, and must be
+ *	  recorded as belonging to the new index, otherwise it would be forgotten
+ *	  on commit, and the new index would be reinitialized as an empty index,
+ *	  when it is next opened.  The caller is responsible for canceling the
+ *	  pending deletion of the physical storage (see
+ *	  RelationPreserveStorage()).
  *
  *	The storage may have existed before the current transaction, so this is
- *	transactional --- on rollback, it reverts to the original relation.
- *
- *	The caller is responsible for canceling the pending deletion of the
- *	physical storage (see RelationPreserveStorage()).
+ *	transactional --- on rollback, it reverts to the original owner.
  */
 void
 TransferGlobalTempRelationStorage(RelFileLocator rlocator, Oid newRelid)
@@ -1328,8 +1348,9 @@ TransferGlobalTempRelationStorage(RelFileLocator rlocator, Oid newRelid)
 		elog(ERROR, "could not find global temporary relation storage {spcOid: %u, dbOid: %u, relNumber: %u}",
 			 rlocator.spcOid, rlocator.dbOid, rlocator.relNumber);
 
-	/* Its previous owner must have been dropped by the current command */
-	Assert(storage_entry->dropped_subid == mySubid);
+	/* If it was scheduled for deletion, it was by the current command */
+	Assert(storage_entry->dropped_subid == mySubid ||
+		   storage_entry->dropped_subid == InvalidSubTransactionId);
 
 	/* Save the previous owner, if not already done in this subtransaction */
 	if (storage_entry->owner.subid != mySubid)
@@ -1422,8 +1443,20 @@ InitGlobalTempRelation(Relation relation)
 		 * relation's default relfilenode.  This should be extremely rare, but
 		 * if it does happen, we cannot proceed, since the two relations would
 		 * share storage.
+		 *
+		 * The exception is a transient relation that a rewrite (e.g., REPACK)
+		 * has swapped storage with (see TransferGlobalTempRelationStorage()).
+		 * The original relation's old storage is now used by the transient
+		 * relation, but remains recorded as belonging to the original
+		 * relation, which is no longer using it.  That's OK, provided that
+		 * the storage isn't about to be dropped.
 		 */
-		if (storage_entry->owner.relid != relation->rd_id)
+		GtrEntry   *owner_entry = FIND_GTR_ENTRY(storage_entry->owner.relid);
+
+		if (storage_entry->owner.relid != relation->rd_id &&
+			(storage_entry->dropped_subid != InvalidSubTransactionId ||
+			 owner_entry == NULL ||
+			 gtr_current_storage(owner_entry) == storage_entry))
 			ereport(ERROR,
 					errcode(ERRCODE_OBJECT_IN_USE),
 					errmsg("could not initialize global temporary relation \"%s\"",

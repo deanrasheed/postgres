@@ -139,6 +139,7 @@ create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
 	Relation	class_rel;
 	Oid			toast_relid;
 	Oid			namespaceid;
+	Oid			tablespaceid;
 	char		toast_relname[NAMEDATALEN];
 	char		toast_idxname[NAMEDATALEN];
 	IndexInfo  *indexInfo;
@@ -162,8 +163,16 @@ create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
 	{
 		StdRdOptToastValueType value_type;
 
-		/* Normal mode, normal check */
-		if (!needs_toast_table(rel))
+		/*
+		 * Normal mode, normal check.  However, when rewriting a global
+		 * temporary table that has a toast table, the new heap must have one
+		 * too, even if it seems not to need one, because other sessions may
+		 * still be using the old toast table, so the toast tables must be
+		 * swapped by content rather than by links.
+		 */
+		if (!needs_toast_table(rel) &&
+			!(OidIsValid(OIDOldToast) &&
+			  rel->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP))
 			return false;
 
 		value_type = RelationGetToastValueType(rel, STDRD_OPTION_TOAST_VALUE_TYPE_OID);
@@ -303,9 +312,20 @@ create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
 	/* It's mapped if and only if its parent is, too */
 	mapped_relation = RelationIsMapped(rel);
 
+	/*
+	 * Toast table goes in the same tablespace as its parent.  For a global
+	 * temporary relation, use the tablespace recorded in pg_class, rather
+	 * than the one that this session's storage is in, which might differ if
+	 * another session moved the relation.
+	 */
+	if (RelationIsGlobalTemp(rel))
+		tablespaceid = get_rel_tablespace(RelationGetRelid(rel));
+	else
+		tablespaceid = rel->rd_rel->reltablespace;
+
 	toast_relid = heap_create_with_catalog(toast_relname,
 										   namespaceid,
-										   rel->rd_rel->reltablespace,
+										   tablespaceid,
 										   toastOid,
 										   InvalidOid,
 										   InvalidOid,
@@ -389,7 +409,7 @@ create_toast_table(Relation rel, Oid toastOid, Oid toastIndexOid,
 				 indexInfo,
 				 list_make2("chunk_id", "chunk_seq"),
 				 BTREE_AM_OID,
-				 rel->rd_rel->reltablespace,
+				 tablespaceid,
 				 collationIds, opclassIds, NULL, coloptions, NULL, (Datum) 0,
 				 INDEX_CREATE_IS_PRIMARY | INDEX_CREATE_SUPPRESS_PROGRESS,
 				 0, true, true, NULL);

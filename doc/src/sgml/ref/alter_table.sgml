@@ -854,7 +854,13 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
       partitions created afterwards with
       <command>CREATE TABLE PARTITION OF</command> will use that tablespace,
       unless overridden by a <literal>TABLESPACE</literal> clause.
-      This form is not currently supported for global temporary tables.
+      When applied to a global temporary table or index, only the current
+      session's data is moved, but the new tablespace is recorded in the
+      catalogs, so sessions that start to use the table afterwards will also
+      use it.  Other sessions already using the table keep their data in the
+      old tablespace, which therefore cannot be dropped until they exit or
+      run <link linkend="sql-discard"><command>DISCARD GLOBAL
+      TEMP</command></link>.
      </para>
 
      <para>
