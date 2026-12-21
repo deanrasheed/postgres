@@ -1,0 +1,258 @@
+Parsed test spec with 2 sessions
+
+starting permutation: nv1 nv1 nv2 nv1 nv2 setval1 nv1 nv2 restart1 nv1 nv2
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      2
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      3
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      2
+(1 row)
+
+step setval1: SELECT setval('gtt_seq', 100);
+setval
+------
+   100
+(1 row)
+
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+    101
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      3
+(1 row)
+
+step restart1: ALTER SEQUENCE gtt_seq RESTART;
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      4
+(1 row)
+
+
+starting permutation: nv1 nv2 disc2 nv1 nv2 cv2
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step disc2: DISCARD GLOBAL TEMP;
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      2
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step cv2: SELECT currval('gtt_seq');
+currval
+-------
+      1
+(1 row)
+
+
+starting permutation: b2 nv2 nv1 setval1 nv1 nv2 c2
+step b2: BEGIN;
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step setval1: SELECT setval('gtt_seq', 100);
+setval
+------
+   100
+(1 row)
+
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+    101
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      2
+(1 row)
+
+step c2: COMMIT;
+
+starting permutation: ins1 b2 ins2 trunc1 ins1 sel1 ins2 sel2 c2
+step ins1: INSERT INTO gtt (val) VALUES ('s1'), ('s1');
+step b2: BEGIN;
+step ins2: INSERT INTO gtt (val) VALUES ('s2');
+step trunc1: TRUNCATE gtt RESTART IDENTITY;
+step ins1: INSERT INTO gtt (val) VALUES ('s1'), ('s1');
+step sel1: SELECT * FROM gtt ORDER BY id;
+id|val
+--+---
+ 1|s1 
+ 2|s1 
+(2 rows)
+
+step ins2: INSERT INTO gtt (val) VALUES ('s2');
+step sel2: SELECT * FROM gtt ORDER BY id;
+id|val
+--+---
+ 1|s2 
+ 2|s2 
+(2 rows)
+
+step c2: COMMIT;
+
+starting permutation: nv1 b2 nv2 restart1 nv2 c2 nv1 nv2
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step b2: BEGIN;
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step restart1: ALTER SEQUENCE gtt_seq RESTART; <waiting ...>
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      2
+(1 row)
+
+step c2: COMMIT;
+step restart1: <... completed>
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      3
+(1 row)
+
+
+starting permutation: nv1 nv2 b2 nv2 incr1 nv2 c2 nv1 nv2
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step b2: BEGIN;
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      2
+(1 row)
+
+step incr1: ALTER SEQUENCE gtt_seq INCREMENT 10; <waiting ...>
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      3
+(1 row)
+
+step c2: COMMIT;
+step incr1: <... completed>
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+     11
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+     13
+(1 row)
+
+
+starting permutation: nv1 nv2 b2 nv2 drop1 c2 nv2
+step nv1: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      1
+(1 row)
+
+step b2: BEGIN;
+step nv2: SELECT nextval('gtt_seq');
+nextval
+-------
+      2
+(1 row)
+
+step drop1: DROP SEQUENCE gtt_seq; <waiting ...>
+step c2: COMMIT;
+step drop1: <... completed>
+step nv2: SELECT nextval('gtt_seq');
+ERROR:  relation "gtt_seq" does not exist

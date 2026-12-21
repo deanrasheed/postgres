@@ -47,8 +47,11 @@ DISCARD { ALL | GLOBAL TEMPORARY | GLOBAL TEMP | PLANS | SEQUENCES | TEMPORARY |
     <listitem>
      <para>
       Deletes all data from global temporary tables used in the current
+      session, and resets global temporary sequences used in the current
       session, restoring them to the state they had before the session first
-      used them.  When the enclosing transaction is committed, all physical
+      used them.  (The <function>currval</function> and
+      <function>lastval</function> state of the sequences is not reset; use
+      <command>DISCARD SEQUENCES</command> for that.)  When the enclosing transaction is committed, all physical
       storage created for global temporary relations used in the session
       is deleted.  This only affects the current session's data, and does
       not block other sessions using the same global temporary tables.

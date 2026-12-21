@@ -74,13 +74,14 @@ typedef struct GtrInfo
 	} while (0)
 
 extern void TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
-										   ProcNumber backend, bool create);
+										   ProcNumber backend, bool create,
+										   bool transactional);
 extern void SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 												 bool is_nonempty);
 extern void ReassignGlobalTempRelationStorage(RelFileLocator rlocator,
 											  Oid newRelid);
 extern void InitGlobalTempRelation(Relation relation);
-extern void RegisterGlobalTempRelation(Relation relation);
+extern void RegisterGlobalTempRelation(Relation relation, bool transactional);
 extern void ForgetGlobalTempRelation(Oid relid);
 extern void GlobalTempRelationAssumeNewRelfilelocator(Oid relid);
 extern void InvalidateGlobalTempRelation(Oid relid);

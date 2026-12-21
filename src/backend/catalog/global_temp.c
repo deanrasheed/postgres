@@ -83,6 +83,7 @@
 #include "catalog/partition.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/storage.h"
+#include "commands/sequence.h"
 #include "commands/tablecmds.h"
 #include "funcapi.h"
 #include "lib/dshash.h"
@@ -1132,12 +1133,20 @@ gtr_update_global_temp_frozen_xids(void)
  *	temporary relation, and arrange for all storage created to be deleted on
  *	backend exit.
  *
+ *	Normally, the creation or deletion of storage is transactional, and is
+ *	undone if the (sub)transaction rolls back.  However, storage may also be
+ *	created non-transactionally (transactional = false), in which case it
+ *	survives rollback.  This is used when a global temporary sequence created
+ *	by another session is initialized in this session (see
+ *	InitGlobalTempRelation()).  Deleting storage is always transactional.
+ *
  *	This is called for global temporary relations whenever storage is created
  *	using RelationCreateStorage() or deleted using RelationDropStorage().
  */
 void
 TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
-							   ProcNumber backend, bool create)
+							   ProcNumber backend, bool create,
+							   bool transactional)
 {
 	GtrStorageEntry *storage_entry;
 
@@ -1167,14 +1176,25 @@ TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 			smgrdounlinkall(&srel, 1, false);
 		smgrclose(srel);
 
-		/* Mark the storage as created in the current subtransaction */
+		/*
+		 * If the creation is transactional, mark the storage as created in
+		 * the current subtransaction, so that it is deleted on rollback.
+		 * Otherwise, it has no subtransaction, as if it had been created in
+		 * an earlier transaction, and there's no need for eoxact cleanup.
+		 */
 		storage_entry->relid = relid;
 		storage_entry->is_nonempty = false;
-		storage_entry->created_subid = GetCurrentSubTransactionId();
+		storage_entry->created_subid = transactional ?
+			GetCurrentSubTransactionId() : InvalidSubTransactionId;
 		storage_entry->dropped_subid = InvalidSubTransactionId;
+
+		if (!transactional)
+			return;
 	}
 	else
 	{
+		Assert(transactional);
+
 		/*
 		 * Mark the storage as deleted in the current subtransaction.
 		 *
@@ -1291,6 +1311,7 @@ void
 InitGlobalTempRelation(Relation relation)
 {
 	GtrStorageEntry *storage_entry;
+	bool		transactional;
 
 	/*
 	 * Cannot create storage during parallel operation.  Checks in the planner
@@ -1303,6 +1324,20 @@ InitGlobalTempRelation(Relation relation)
 	 */
 	if (IsInParallelMode() || IsParallelWorker())
 		return;
+
+	/*
+	 * Normally, initializing a relation in this session is transactional, and
+	 * is undone if the (sub)transaction rolls back.  However, a sequence
+	 * created by another session that is being initialized for the first time
+	 * in this session is initialized non-transactionally, so that, as with a
+	 * permanent sequence, values obtained from it are not reissued after
+	 * rollback.  If we already know about the sequence (e.g., DISCARD or
+	 * rollback of TRUNCATE ... RESTART IDENTITY in this transaction removed
+	 * its storage), its reinitialization is transactional, so that it is
+	 * undone if the operation that removed its storage is.
+	 */
+	transactional = !(relation->rd_rel->relkind == RELKIND_SEQUENCE &&
+					  FIND_GTR_ENTRY(relation->rd_id) == NULL);
 
 	/*
 	 * Create storage for the relation, if it has none.  Relations created in
@@ -1354,7 +1389,7 @@ InitGlobalTempRelation(Relation relation)
 			RelationCreateStorage(relation->rd_id,
 								  relation->rd_locator,
 								  relation->rd_rel->relpersistence,
-								  true);
+								  transactional);
 
 		/*
 		 * Register the relation's ON COMMIT action, if it's DELETE ROWS (may
@@ -1410,6 +1445,10 @@ InitGlobalTempRelation(Relation relation)
 					GlobalTempIndexValidityChanged(RelationGetRelid(relation));
 			}
 		}
+
+		/* If it's a sequence, fill it with its initial state */
+		if (relation->rd_rel->relkind == RELKIND_SEQUENCE)
+			InitGlobalTempSequence(relation);
 	}
 
 	/*
@@ -1444,7 +1483,7 @@ InitGlobalTempRelation(Relation relation)
 	}
 
 	/* Track our use of the relation, if we haven't already done so */
-	RegisterGlobalTempRelation(relation);
+	RegisterGlobalTempRelation(relation, transactional);
 }
 
 /*
@@ -1554,13 +1593,18 @@ gtr_any_leaf_index_invalid(Oid indexId)
  *	already done so.  The relation will be recorded as having data, if it has
  *	non-empty physical storage.
  *
+ *	If transactional is true (the normal case), a new entry is recorded as
+ *	created in the current subtransaction, and is removed if it rolls back.
+ *	Otherwise, it is recorded as if it was created in an earlier transaction,
+ *	and survives rollback (see InitGlobalTempRelation()).
+ *
  *	NB: this processing must be idempotent, because it is called both when a
  *	global temporary relation is created in this session, and when one that
  *	was created by some other backend is opened for the first time, as well as
  *	after a relcache invalidation.
  */
 void
-RegisterGlobalTempRelation(Relation relation)
+RegisterGlobalTempRelation(Relation relation, bool transactional)
 {
 	Oid			relid = relation->rd_id;
 	GtrEntry   *gtr_entry;
@@ -1606,15 +1650,19 @@ RegisterGlobalTempRelation(Relation relation)
 		gtr_entry->history.info.indisready = (relation->rd_index == NULL ||
 											  relation->rd_index->indisready);
 
-		/* Record the entry as created in the current subtransaction */
-		gtr_entry->created_subid = GetCurrentSubTransactionId();
+		/*
+		 * Record the entry as created in the current subtransaction, if this
+		 * is transactional, and flag it for eoxact cleanup.
+		 */
+		gtr_entry->created_subid = transactional ?
+			GetCurrentSubTransactionId() : InvalidSubTransactionId;
 		gtr_entry->dropped_subid = InvalidSubTransactionId;
 
 		gtr_entry->history.subid = gtr_entry->created_subid;
 		gtr_entry->history.prev = NULL;
 
-		/* Flag the entry for eoxact cleanup */
-		EOXactListAdd(relid);
+		if (transactional)
+			EOXactListAdd(relid);
 
 		/*
 		 * If this backend's gtt_frozenxid and gtt_minmxid haven't been set
