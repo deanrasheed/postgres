@@ -80,8 +80,12 @@
 #include "access/xlogutils.h"
 #include "catalog/global_temp.h"
 #include "catalog/index.h"
+#include "catalog/indexing.h"
 #include "catalog/partition.h"
+#include "catalog/pg_global_temp_statistic.h"
+#include "catalog/pg_global_temp_statistic_ext_data.h"
 #include "catalog/pg_inherits.h"
+#include "catalog/pg_statistic_ext_data.h"
 #include "catalog/storage.h"
 #include "commands/sequence.h"
 #include "commands/tablecmds.h"
@@ -94,6 +98,8 @@
 #include "storage/shmem.h"
 #include "storage/subsystems.h"
 #include "utils/builtins.h"
+#include "utils/catcache.h"
+#include "utils/fmgroids.h"
 #include "utils/fmgrprotos.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
@@ -131,6 +137,8 @@ typedef struct GtrEntry
 	bool		has_data;		/* counted as having data in the shared usage
 								 * table? */
 	bool		clear_pending;	/* has_data to be cleared at end of xact? */
+	bool		has_stats;		/* counted as having column statistics in the
+								 * shared usage table? */
 	GtrInfoHistory history;		/* history of rel's session-local info */
 	SubTransactionId created_subid; /* entry was created in current xact */
 	SubTransactionId dropped_subid; /* dropped with another subid set */
@@ -249,8 +257,10 @@ static SubTransactionId discard_subid = InvalidSubTransactionId;
  *
  *	Shared hash table recording all global temporary relation usage across all
  *	databases and backends.  For each relation, "usage_count" records the
- *	number of backends (including us) using the relation.  Entries are
- *	removed when the usage count hits zero.
+ *	number of backends (including us) with data in the relation, and
+ *	"stats_count" records the number of backends with column statistics for
+ *	it (see SetGlobalTempRelationHasStatistics()).  Entries are removed when
+ *	both counts hit zero.
  */
 typedef struct GtrSharedUsageKey
 {
@@ -261,7 +271,9 @@ typedef struct GtrSharedUsageKey
 typedef struct GtrSharedUsageEntry
 {
 	GtrSharedUsageKey key;		/* lookup key: (dbid, relid) of relation */
-	int			usage_count;	/* number of backends accessing relation */
+	int			usage_count;	/* number of backends with data in relation */
+	int			stats_count;	/* number of backends with column statistics
+								 * for relation */
 } GtrSharedUsageEntry;
 
 static const dshash_parameters gtr_shared_usage_params = {
@@ -531,7 +543,10 @@ gtr_set_has_data(GtrEntry *gtr_entry)
 		if (found)
 			usage_entry->usage_count++;
 		else
+		{
 			usage_entry->usage_count = 1;
+			usage_entry->stats_count = 0;
+		}
 
 		dshash_release_lock(gtr_shared_usage, usage_entry);
 
@@ -578,19 +593,106 @@ gtr_clear_has_data(GtrEntry *gtr_entry)
 			elog(WARNING,
 				 "shared usage entry for global temporary relation %u not found",
 				 gtr_entry->relid);
-		else if (usage_entry->usage_count > 1)
+		else if (usage_entry->usage_count > 1 || usage_entry->stats_count > 0)
 		{
-			/* Other backends still have data in the relation */
+			/* Other backends still have data or statistics for the relation */
 			usage_entry->usage_count--;
 			dshash_release_lock(gtr_shared_usage, usage_entry);
 		}
 		else
 		{
-			/* No more backends with data in the relation */
+			/* No more backends with data or statistics for the relation */
 			dshash_delete_entry(gtr_shared_usage, usage_entry);
 		}
 
 		gtr_entry->has_data = false;
+	}
+}
+
+/*
+ * gtr_set_has_stats
+ *
+ *	Record that this backend has column statistics for a global temporary
+ *	relation, adding our contribution to its stats_count in the shared usage
+ *	hash table, if we haven't already done so.  Like gtr_set_has_data(), this
+ *	may need to allocate shared memory, so it must not be called during
+ *	transaction abort.
+ */
+static void
+gtr_set_has_stats(GtrEntry *gtr_entry)
+{
+	if (!gtr_entry->has_stats)
+	{
+		GtrSharedUsageKey usage_key;
+		GtrSharedUsageEntry *usage_entry;
+		bool		found;
+
+		/* Caller is assumed to have initialized the shared usage hash table */
+		Assert(gtr_shared_usage != NULL);
+
+		/* Add/update shared usage entry */
+		usage_key.dbid = MyDatabaseId;
+		usage_key.relid = gtr_entry->relid;
+		usage_entry = dshash_find_or_insert(gtr_shared_usage, &usage_key,
+											&found);
+
+		if (found)
+			usage_entry->stats_count++;
+		else
+		{
+			usage_entry->usage_count = 0;
+			usage_entry->stats_count = 1;
+		}
+
+		dshash_release_lock(gtr_shared_usage, usage_entry);
+
+		/* Shared usage update succeeded; update the entry to match */
+		gtr_entry->has_stats = true;
+	}
+}
+
+/*
+ * gtr_clear_has_stats
+ *
+ *	Record that this backend no longer has column statistics for a global
+ *	temporary relation, removing our contribution to its stats_count in the
+ *	shared usage hash table, if we haven't already done so.  Like
+ *	gtr_clear_has_data(), this is safe to call during transaction abort and
+ *	in the backend exit callback.
+ */
+static void
+gtr_clear_has_stats(GtrEntry *gtr_entry)
+{
+	if (gtr_entry->has_stats)
+	{
+		GtrSharedUsageKey usage_key;
+		GtrSharedUsageEntry *usage_entry;
+
+		/* If we have statistics, the shared usage table must be initialized */
+		Assert(gtr_shared_usage != NULL);
+
+		/* Update/delete shared usage entry */
+		usage_key.dbid = MyDatabaseId;
+		usage_key.relid = gtr_entry->relid;
+		usage_entry = dshash_find(gtr_shared_usage, &usage_key, true);
+
+		if (usage_entry == NULL)
+			elog(WARNING,
+				 "shared usage entry for global temporary relation %u not found",
+				 gtr_entry->relid);
+		else if (usage_entry->stats_count > 1 || usage_entry->usage_count > 0)
+		{
+			/* Other backends still have data or statistics for the relation */
+			usage_entry->stats_count--;
+			dshash_release_lock(gtr_shared_usage, usage_entry);
+		}
+		else
+		{
+			/* No more backends with data or statistics for the relation */
+			dshash_delete_entry(gtr_shared_usage, usage_entry);
+		}
+
+		gtr_entry->has_stats = false;
 	}
 }
 
@@ -610,7 +712,10 @@ gtr_remove_all_usage_on_exit(int code, Datum arg)
 
 		hash_seq_init(&status, gtr_entries);
 		while ((gtr_entry = hash_seq_search(&status)) != NULL)
+		{
 			gtr_clear_has_data(gtr_entry);
+			gtr_clear_has_stats(gtr_entry);
+		}
 	}
 }
 
@@ -913,7 +1018,39 @@ gtr_remove_entry(GtrEntry *gtr_entry)
 	Oid			relid = gtr_entry->relid;
 
 	gtr_clear_has_data(gtr_entry);
+	gtr_clear_has_stats(gtr_entry);
 	(void) hash_search(gtr_entries, &relid, HASH_REMOVE, NULL);
+}
+
+/*
+ * gtr_flush_catalog_caches
+ *
+ *	If a GtrEntry is for a global temporary catalog table, flush this
+ *	session's syscache entries for it.  This must be done whenever its storage
+ *	is replaced by different storage (e.g., by DISCARD, or by the rollback of
+ *	a DISCARD), since the syscache entries were loaded from the old storage.
+ *	This is not done using the normal transactional invalidation mechanism,
+ *	since storage changes aren't tied to command counter increments.
+ */
+static void
+gtr_flush_catalog_caches(GtrEntry *gtr_entry)
+{
+	if (gtr_entry->relkind == RELKIND_RELATION &&
+		IsGlobalTempCatalogRelation(gtr_entry->relid))
+		CatalogCacheFlushCatalog(gtr_entry->relid);
+}
+
+/*
+ * gtr_info_restored
+ *
+ *	Do any work needed after a GtrEntry's relation information has been
+ *	restored to an earlier version, upon (sub)transaction rollback.
+ */
+static void
+gtr_info_restored(GtrEntry *gtr_entry, RelFileNumber old_relfilenode)
+{
+	if (gtr_entry->history.info.relfilenode != old_relfilenode)
+		gtr_flush_catalog_caches(gtr_entry);
 }
 
 /*
@@ -976,8 +1113,11 @@ AtEOXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit)
 		}
 		else
 		{
+			RelFileNumber old_relfilenode = gtr_entry->history.info.relfilenode;
+
 			Assert(prev != NULL);
 			gtr_entry->history = *prev;
+			gtr_info_restored(gtr_entry, old_relfilenode);
 			restored = true;
 		}
 	}
@@ -1068,8 +1208,11 @@ AtEOSubXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit,
 		}
 		else
 		{
+			RelFileNumber old_relfilenode = gtr_entry->history.info.relfilenode;
+
 			Assert(prev != NULL);
 			gtr_entry->history = *prev;
+			gtr_info_restored(gtr_entry, old_relfilenode);
 
 			/* Subrollback (of e.g., REINDEX) might change "has data" */
 			gtr_update_has_data(gtr_entry);
@@ -1288,6 +1431,7 @@ ReassignGlobalTempRelationStorage(RelFileLocator rlocator, Oid newRelid)
 static bool gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator);
 static bool gtr_heap_has_data(Oid heapId);
 static bool gtr_any_leaf_index_invalid(Oid indexId);
+static void gtr_remove_dropped_statistics(void);
 
 /*
  * InitGlobalTempRelation
@@ -1625,6 +1769,7 @@ RegisterGlobalTempRelation(Relation relation, bool transactional)
 		gtr_entry->relkind = relation->rd_rel->relkind;
 		gtr_entry->has_data = false;
 		gtr_entry->clear_pending = false;
+		gtr_entry->has_stats = false;
 		COPY_PG_CLASS_GTR_INFO(relation->rd_rel, gtr_info);
 
 		/*
@@ -1906,12 +2051,127 @@ ProcessInvalidatedGlobalTempRelations(void)
 			remove_on_commit_action(relid);
 		}
 
+		/*
+		 * Delete this session's statistics for the dropped relations.  This
+		 * is transactional, and so may also be undone by a (sub)rollback.
+		 */
+		gtr_remove_dropped_statistics();
+
 		/* Schedule gtt_frozenxid and gtt_minmxid to be updated on commit */
 		UpdateGlobalTempFrozenXids(false);
 
 		/* All dropped relations have been processed, as of this subxact */
 		processed_dropped_subid = GetCurrentSubTransactionId();
 	}
+}
+
+/*
+ * gtr_remove_dropped_statistics
+ *
+ *	Delete this session's column statistics for the relations in gtrs_dropped
+ *	from pg_global_temp_statistic, and any extended statistics data that has
+ *	been orphaned by those drops from pg_global_temp_statistic_ext_data.
+ *
+ *	When another backend drops a global temporary relation, it can only delete
+ *	its own statistics for the relation, so every other session that has
+ *	statistics for it must delete its own.  Otherwise, those rows would be
+ *	left behind, and might be mistaken for statistics on a new relation that
+ *	reuses the OID.
+ *
+ *	A session that has never used one of these catalogs has no rows to delete,
+ *	so we skip opening the catalog in that case.  Otherwise, opening it would
+ *	needlessly create local storage for it.
+ */
+static void
+gtr_remove_dropped_statistics(void)
+{
+	Oid			statrelid = GlobalTempStatisticRelationId;
+	Oid			extdatarelid = GlobalTempStatisticExtDataRelationId;
+	int			orig_xact_flags = MyXactFlags;
+	bool		tuples_deleted = false;
+	Relation	statrel;
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	if (FIND_GTR_ENTRY(statrelid) != NULL)
+	{
+		statrel = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
+
+		foreach_oid(relid, gtrs_dropped)
+		{
+			ScanKeyData key[1];
+
+			ScanKeyInit(&key[0],
+						Anum_pg_global_temp_statistic_starelid,
+						BTEqualStrategyNumber, F_OIDEQ,
+						ObjectIdGetDatum(relid));
+
+			scan = systable_beginscan(statrel,
+									  GlobalTempStatisticRelidAttnumInhIndexId,
+									  true, NULL, 1, key);
+
+			while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+			{
+				CatalogTupleDelete(statrel, &tuple->t_self);
+				tuples_deleted = true;
+			}
+
+			systable_endscan(scan);
+		}
+
+		table_close(statrel, RowExclusiveLock);
+	}
+
+	/*
+	 * pg_global_temp_statistic_ext_data has no column referring back to the
+	 * relation, so we can't look up the rows for the dropped relations.
+	 * Instead, scan the whole catalog, and delete any rows whose statistics
+	 * object no longer exists.  This is not as expensive as it might seem,
+	 * since this catalog only holds rows for statistics objects on global
+	 * temporary tables that this session has analyzed.  This also tidies up
+	 * rows for statistics objects dropped by other sessions (since another
+	 * session cannot delete this session's rows), whether or not they were on
+	 * one of the dropped relations.
+	 */
+	if (FIND_GTR_ENTRY(extdatarelid) != NULL)
+	{
+		statrel = table_open(GlobalTempStatisticExtDataRelationId,
+							 RowExclusiveLock);
+
+		scan = systable_beginscan(statrel, InvalidOid, false, NULL, 0, NULL);
+
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			/* pg_global_temp_statistic_ext_data matches pg_statistic_ext_data */
+			Form_pg_statistic_ext_data form;
+
+			form = (Form_pg_statistic_ext_data) GETSTRUCT(tuple);
+
+			if (!SearchSysCacheExists1(STATEXTOID,
+									   ObjectIdGetDatum(form->stxoid)))
+			{
+				CatalogTupleDelete(statrel, &tuple->t_self);
+				tuples_deleted = true;
+			}
+		}
+
+		systable_endscan(scan);
+
+		table_close(statrel, RowExclusiveLock);
+	}
+
+	/* If we deleted anything, make the changes visible */
+	if (tuples_deleted)
+		CommandCounterIncrement();
+
+	/*
+	 * Opening the catalogs above marks the transaction as having accessed a
+	 * temporary relation.  Undo that, if it wasn't already set on entry,
+	 * otherwise PREPARE TRANSACTION would fail for this transaction, even if
+	 * the user hadn't accessed any temporary relations.
+	 */
+	if ((orig_xact_flags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) == 0)
+		MyXactFlags &= ~XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
 }
 
 /*
@@ -2197,6 +2457,76 @@ GlobalTempRelationHasData(Oid relid)
 }
 
 /*
+ * SetGlobalTempRelationHasStatistics
+ *
+ *	Record that this session has stored column statistics for a global
+ *	temporary relation in pg_global_temp_statistic.
+ *
+ *	This is recorded in the shared usage table, separately from whether the
+ *	session has data in the relation, since the statistics may outlive the
+ *	data (e.g., if the relation is analyzed, and then truncated, perhaps by
+ *	ON COMMIT DELETE ROWS).  Other sessions use this to prevent changes that
+ *	would make the statistics invalid, such as rewriting the relation to
+ *	change the type of a column (see ATRewriteTables()), since they cannot
+ *	delete this session's statistics, and using statistics of the wrong type
+ *	could crash the planner.
+ *
+ *	This is not cleared until the relation is discarded or dropped, or the
+ *	session ends, and it is not undone by rollback, which errs on the safe
+ *	side.
+ */
+void
+SetGlobalTempRelationHasStatistics(Oid relid)
+{
+	GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
+
+	/* The relation should be open, so it should have an entry */
+	if (gtr_entry == NULL)
+		elog(ERROR, "cache lookup failed for global temp relation %u", relid);
+
+	gtr_init_usage_table();
+	gtr_set_has_stats(gtr_entry);
+}
+
+/*
+ * OtherSessionHasGlobalTempStatistics
+ *
+ *	Test if any other backend has column statistics for the specified global
+ *	temporary relation (see SetGlobalTempRelationHasStatistics()).  As with
+ *	OtherSessionHasGlobalTempData(), the caller should have an exclusive lock
+ *	on the relation.
+ */
+bool
+OtherSessionHasGlobalTempStatistics(Oid relid)
+{
+	GtrEntry   *gtr_entry;
+	bool		has_stats_locally;
+	GtrSharedUsageKey usage_key;
+	GtrSharedUsageEntry *usage_entry;
+	int			stats_count;
+
+	gtr_init_usage_table();
+
+	gtr_entry = FIND_GTR_ENTRY(relid);
+	has_stats_locally = (gtr_entry != NULL && gtr_entry->has_stats);
+
+	/* Total stats count (including us) */
+	usage_key.dbid = MyDatabaseId;
+	usage_key.relid = relid;
+	usage_entry = dshash_find(gtr_shared_usage, &usage_key, false);
+
+	if (usage_entry)
+	{
+		stats_count = usage_entry->stats_count;
+		dshash_release_lock(gtr_shared_usage, usage_entry);
+	}
+	else
+		stats_count = 0;
+
+	return has_stats_locally ? (stats_count > 1) : (stats_count > 0);
+}
+
+/*
  * OtherSessionHasGlobalTempData
  *
  *	Test if any other backend is using the specified global temporary
@@ -2234,7 +2564,6 @@ OtherSessionHasGlobalTempData(Oid relid)
 	if (usage_entry)
 	{
 		usage_count = usage_entry->usage_count;
-		Assert(usage_count > 0);
 		dshash_release_lock(gtr_shared_usage, usage_entry);
 	}
 	else
@@ -2268,8 +2597,9 @@ GetAllGlobalTempRelationsWithData(Oid dbid)
 	dshash_seq_init(&status, gtr_shared_usage, false);
 	while ((usage_entry = dshash_seq_next(&status)) != NULL)
 	{
-		Assert(usage_entry->usage_count > 0);
-		if (!OidIsValid(dbid) || usage_entry->key.dbid == dbid)
+		Assert(usage_entry->usage_count > 0 || usage_entry->stats_count > 0);
+		if (usage_entry->usage_count > 0 &&
+			(!OidIsValid(dbid) || usage_entry->key.dbid == dbid))
 			rels_in_use = lappend_oid(rels_in_use, usage_entry->key.relid);
 	}
 	dshash_seq_term(&status);
@@ -2555,6 +2885,15 @@ DiscardGlobalTempRelations(void)
 		 * relfilenode for reinitialization.)
 		 */
 		RelationMarkInvalid(relid);
+
+		/*
+		 * If it's a global temporary catalog, flush its syscache entries,
+		 * which no longer reflect its contents.  This only affects this
+		 * session, so there's no need to notify other sessions.  If the
+		 * DISCARD is rolled back, they will be flushed again (see
+		 * gtr_info_restored()).
+		 */
+		gtr_flush_catalog_caches(gtr_entry);
 
 		/* Forget its ON COMMIT action */
 		remove_on_commit_action(relid);

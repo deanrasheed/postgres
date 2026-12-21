@@ -258,21 +258,6 @@ RangeVarCallbackForStats(const RangeVar *relation,
 
 
 /*
- * Reject attempts to modify column-level or extended statistics of a global
- * temporary relation.  Such statistics would be stored in shared catalogs,
- * so they are not supported yet.
- */
-void
-stats_reject_global_temp(Oid reloid)
-{
-	if (get_rel_persistence(reloid) == RELPERSISTENCE_GLOBAL_TEMP)
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot modify column or extended statistics of global temporary relation \"%s\"",
-					   get_rel_name(reloid)));
-}
-
-/*
  * Find the argument number for the given argument name, returning -1 if not
  * found.
  */

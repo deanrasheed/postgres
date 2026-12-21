@@ -6242,6 +6242,24 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 	{
 		AlteredTableInfo *tab = (AlteredTableInfo *) lfirst(ltab);
 
+		/*
+		 * Don't allow a column of a global temporary table to be rewritten
+		 * (e.g., to change its type) if another session has column statistics
+		 * for the table, even if it has no data in it.  We can't delete
+		 * another session's statistics, and it would continue to use them
+		 * after the change, which might crash the planner, if the column's
+		 * type had changed.  This applies to partitioned tables too, since
+		 * they have their own statistics.
+		 */
+		if ((tab->rewrite & AT_REWRITE_COLUMN_REWRITE) != 0 &&
+			tab->oldrelpersistence == RELPERSISTENCE_GLOBAL_TEMP &&
+			OtherSessionHasGlobalTempStatistics(tab->relid))
+			ereport(ERROR,
+					errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					errmsg("cannot rewrite global temporary table \"%s\" because it is being used in another session",
+						   get_rel_name(tab->relid)),
+					errdetail("Another session has column statistics for the table."));
+
 		/* Relations without storage may be ignored here */
 		if (!RELKIND_HAS_STORAGE(tab->relkind))
 			continue;

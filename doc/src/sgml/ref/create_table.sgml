@@ -2154,7 +2154,11 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
         <literal>UNIQUE</literal>, or <literal>FOREIGN KEY</literal>
         constraint, or that need to rewrite the table, such as changing a
         column's data type or the table's access method, fail if any other
-        session has data in the table.
+        session has data in the table.  Changing a column's data type in a
+        way that requires the table to be rewritten also fails if any other
+        session has per-column statistics for the table, even if it has no
+        data in it, since that session's statistics for the column would no
+        longer be valid.
         Likewise, <xref linkend="sql-alterdomain"/> fails if a constraint
         being added or validated would need to check data in a global
         temporary table in another session.
@@ -2188,9 +2192,14 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
     </para>
 
     <para>
-     <xref linkend="sql-analyze"/> does not yet collect per-column or
-     extended statistics for global temporary tables, only table-level
-     statistics (the row count and number of pages).
+     The statistics collected by <xref linkend="sql-analyze"/> for a global
+     temporary table, including per-column and extended statistics, are
+     private to the current session, since they describe its data.  Each
+     session that uses a global temporary table should therefore analyze it
+     itself (autovacuum does not process global temporary tables).
+     Per-column and extended statistics are stored in the global temporary
+     catalogs <link linkend="catalog-pg-global-temp-statistic"><structname>pg_global_temp_statistic</structname></link>
+     and <link linkend="catalog-pg-global-temp-statistic-ext-data"><structname>pg_global_temp_statistic_ext_data</structname></link>.
     </para>
 
  </refsect1>

@@ -26,8 +26,10 @@
 #include "access/tupconvert.h"
 #include "access/visibilitymap.h"
 #include "access/xact.h"
+#include "catalog/global_temp.h"
 #include "catalog/index.h"
 #include "catalog/indexing.h"
+#include "catalog/pg_global_temp_statistic.h"
 #include "catalog/pg_inherits.h"
 #include "commands/progress.h"
 #include "commands/tablecmds.h"
@@ -216,9 +218,11 @@ analyze_rel(Oid relid, RangeVar *relation,
 	}
 
 	/*
-	 * We can ANALYZE any table except pg_statistic. See update_attstats
+	 * We can ANALYZE any table except pg_statistic and
+	 * pg_global_temp_statistic.  See update_attstats
 	 */
-	if (RelationGetRelid(onerel) == StatisticRelationId)
+	if (RelationGetRelid(onerel) == StatisticRelationId ||
+		RelationGetRelid(onerel) == GlobalTempStatisticRelationId)
 	{
 		relation_close(onerel, lockmode);
 		return;
@@ -625,14 +629,12 @@ do_analyze_rel(Relation onerel, const VacuumParams *params,
 	 * responsible to make sure that whatever they store into the VacAttrStats
 	 * structure is allocated in anl_context.
 	 *
-	 * For a global temporary relation, we only compute relation-level
-	 * statistics (stored in its session-local GtrInfo).  Column-level and
-	 * extended statistics would be written to the shared catalogs
-	 * pg_statistic and pg_statistic_ext_data, making one session's data
-	 * visible to, and used by, all other sessions, so they are not computed
-	 * at all.
+	 * For a global temporary relation, the column-level and extended
+	 * statistics are stored in the global temporary catalogs
+	 * pg_global_temp_statistic and pg_global_temp_statistic_ext_data, so they
+	 * are private to this session, like the relation's data.
 	 */
-	if (numrows > 0 && !RelationIsGlobalTemp(onerel))
+	if (numrows > 0)
 	{
 		MemoryContext col_context,
 					old_context;
@@ -1955,20 +1957,26 @@ build_statistic_tuple(Oid relid, int attnum, bool inh,
  *		relation has stats about the whole relation, and there is a
  *		pg_statistic row for each (non-system) attribute that has ever
  *		been analyzed.  The pg_class values are updated by VACUUM, not here.
+ *		For a global temporary relation, the whole-relation stats are held in
+ *		session-local memory instead of pg_class, and the per-attribute rows
+ *		are stored in pg_global_temp_statistic instead of pg_statistic.
  *
  *		pg_statistic rows are just added or updated normally.  This means
  *		that pg_statistic will probably contain some deleted rows at the
  *		completion of a vacuum cycle, unless it happens to get vacuumed last.
  *
- *		To keep things simple, we punt for pg_statistic, and don't try
- *		to compute or store rows for pg_statistic itself in pg_statistic.
- *		This could possibly be made to work, but it's not worth the trouble.
- *		Note analyze_rel() has seen to it that we won't come here when
- *		vacuuming pg_statistic itself.
+ *		To keep things simple, we punt for pg_statistic and
+ *		pg_global_temp_statistic, and don't try to compute or store rows for
+ *		them in themselves.  This could possibly be made to work, but it's not
+ *		worth the trouble.  Note analyze_rel() has seen to it that we won't
+ *		come here when vacuuming pg_statistic or pg_global_temp_statistic.
  *
  *		Note: there would be a race condition here if two backends could
  *		ANALYZE the same table concurrently.  Presently, we lock that out
  *		by taking a self-exclusive lock on the relation in analyze_rel().
+ *		For a global temporary relation, two backends can ANALYZE it
+ *		concurrently, but each writes only to its own private contents of
+ *		pg_global_temp_statistic, so there is no race.
  */
 static void
 update_attstats(Oid relid, bool inh, int natts, VacAttrStats **vacattrstats)
@@ -1976,11 +1984,23 @@ update_attstats(Oid relid, bool inh, int natts, VacAttrStats **vacattrstats)
 	Relation	sd;
 	int			attno;
 	CatalogIndexState indstate = NULL;
+	SysCacheIdentifier cacheId;
 
 	if (natts <= 0)
 		return;					/* nothing to do */
 
-	sd = table_open(StatisticRelationId, RowExclusiveLock);
+	if (rel_is_global_temp(relid))
+	{
+		/* See SetGlobalTempRelationHasStatistics() */
+		SetGlobalTempRelationHasStatistics(relid);
+		sd = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
+		cacheId = GLOBALTEMPSTATRELATTINH;
+	}
+	else
+	{
+		sd = table_open(StatisticRelationId, RowExclusiveLock);
+		cacheId = STATRELATTINH;
+	}
 
 	for (attno = 0; attno < natts; attno++)
 	{
@@ -1997,7 +2017,7 @@ update_attstats(Oid relid, bool inh, int natts, VacAttrStats **vacattrstats)
 			indstate = CatalogOpenIndexes(sd);
 
 		/* Is there already a pg_statistic tuple for this attribute? */
-		oldtup = SearchSysCache3(STATRELATTINH,
+		oldtup = SearchSysCache3(cacheId,
 								 ObjectIdGetDatum(relid),
 								 Int16GetDatum(stats->tupattnum),
 								 BoolGetDatum(inh));

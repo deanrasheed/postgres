@@ -92,8 +92,10 @@ extern void AtEOSubXact_GlobalTempRelation(bool isCommit,
 										   SubTransactionId mySubid,
 										   SubTransactionId parentSubid);
 extern bool GlobalTempRelationHasData(Oid relid);
+extern void SetGlobalTempRelationHasStatistics(Oid relid);
 extern void GlobalTempIndexValidityChanged(Oid indexId);
 extern bool OtherSessionHasGlobalTempData(Oid relid);
+extern bool OtherSessionHasGlobalTempStatistics(Oid relid);
 extern List *GetAllGlobalTempRelationsWithData(Oid dbId);
 extern GtrInfo *GetGlobalTempRelationInfo(Oid relid);
 extern GtrInfo *GetGlobalTempRelationInfoForUpdate(Oid relid);
