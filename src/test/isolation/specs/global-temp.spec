@@ -12,9 +12,10 @@ setup
   CREATE GLOBAL TEMP TABLE gtt_delete (key int, val text) ON COMMIT DELETE ROWS;
 
   -- This session's global temporary relations, without OIDs in the names
+  -- (ignoring the global temporary system catalogs)
   CREATE VIEW gtt_used AS
     SELECT regexp_replace(oid::regclass::text, '_\d+', '_NNN', 'g') AS rel, has_data
-      FROM pg_global_temp_relations();
+      FROM pg_global_temp_relations() WHERE oid >= 16384;
 
   -- The setup session has initialized the relations; make sure that it
   -- doesn't count as another session using them

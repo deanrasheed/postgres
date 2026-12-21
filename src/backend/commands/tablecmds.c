@@ -16396,6 +16396,7 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation rel,
 	HeapTuple	depTup;
 	ObjectAddress address;
 	XLogRecPtr	attversion = InvalidXLogRecPtr;
+	bool		gtt_stats_valid;
 
 	/*
 	 * Clear all the missing values if we're rewriting the table, since this
@@ -16645,6 +16646,15 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation rel,
 	 * atthasmissing.
 	 */
 	Assert(HasVersionedAttributes(rel) || allowSystemTableMods);
+
+	/*
+	 * For a global temporary table, check whether this session's column
+	 * statistics are valid before changing the attribute versions (see
+	 * below).
+	 */
+	gtt_stats_valid = RelationIsGlobalTemp(rel) &&
+		GlobalTempRelationStatsAreValid(RelationGetRelid(rel));
+
 	if (HasVersionedAttributes(rel))
 	{
 		HeapTuple	newTup;
@@ -16670,6 +16680,17 @@ ATExecAlterColumnType(AlteredTableInfo *tab, Relation rel,
 	if (HasVersionedAttributes(rel) &&
 		attnum + 1 <= RelationGetNumberOfAttributes(rel))
 		SetAttributeVersions(rel, attnum + 1, attversion);
+
+	/*
+	 * For a global temporary table, other sessions' column statistics for the
+	 * table are now stale, and will be ignored, since the attribute versions
+	 * have changed.  This session's statistics for this column are deleted
+	 * below, so if its statistics were valid, update its recorded attribute
+	 * version so that its statistics for other columns remain valid.
+	 */
+	if (gtt_stats_valid && attversion != InvalidXLogRecPtr)
+		GlobalTempRelationColumnTypeChanged(RelationGetRelid(rel), attnum,
+											attversion);
 
 	table_close(attrelation, RowExclusiveLock);
 

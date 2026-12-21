@@ -19,10 +19,12 @@
 #include "access/table.h"
 #include "catalog/catalog.h"
 #include "catalog/dependency.h"
+#include "catalog/global_temp.h"
 #include "catalog/heap.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
+#include "catalog/pg_global_temp_statistic_ext_data.h"
 #include "catalog/pg_namespace.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
@@ -803,14 +805,32 @@ AlterStatistics(AlterStatsStmt *stmt)
  * exists, so don't error out.
  */
 void
-RemoveStatisticsDataById(Oid statsOid, bool inh)
+RemoveStatisticsDataById(Oid relid, Oid statsOid, bool inh)
 {
 	Relation	relation;
+	SysCacheIdentifier cacheId;
 	HeapTuple	tup;
 
-	relation = table_open(StatisticExtDataRelationId, RowExclusiveLock);
+	if (rel_is_global_temp(relid))
+	{
+		/*
+		 * If this session has never used pg_global_temp_statistic_ext_data,
+		 * it has no data to remove, and opening it would needlessly create
+		 * local storage for it.
+		 */
+		if (GetGlobalTempRelationInfo(GlobalTempStatisticExtDataRelationId) == NULL)
+			return;
 
-	tup = SearchSysCache2(STATEXTDATASTXOID, ObjectIdGetDatum(statsOid),
+		relation = table_open(GlobalTempStatisticExtDataRelationId, RowExclusiveLock);
+		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
+	}
+	else
+	{
+		relation = table_open(StatisticExtDataRelationId, RowExclusiveLock);
+		cacheId = STATEXTDATASTXOID;
+	}
+
+	tup = SearchSysCache2(cacheId, ObjectIdGetDatum(statsOid),
 						  BoolGetDatum(inh));
 
 	/* We don't know if the data row for inh value exists. */
@@ -858,8 +878,8 @@ RemoveStatisticsById(Oid statsOid)
 	 */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
 
-	RemoveStatisticsDataById(statsOid, true);
-	RemoveStatisticsDataById(statsOid, false);
+	RemoveStatisticsDataById(relid, statsOid, true);
+	RemoveStatisticsDataById(relid, statsOid, false);
 
 	CacheInvalidateRelcacheByRelid(relid);
 

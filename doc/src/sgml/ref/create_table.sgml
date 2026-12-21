@@ -2188,12 +2188,6 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
     </para>
 
     <para>
-     <xref linkend="sql-analyze"/> does not yet collect per-column or
-     extended statistics for global temporary tables, only table-level
-     statistics (the row count and number of pages).
-    </para>
-
-    <para>
      A foreign key may reference a global temporary table defined with
      <literal>ON COMMIT DELETE ROWS</literal> only if the referencing table is
      also defined with <literal>ON COMMIT DELETE ROWS</literal>.  If either
@@ -2206,6 +2200,20 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
      On a hot standby server, global temporary tables can be read, but not
      modified, so they are always empty (see
      <xref linkend="hot-standby-users"/>).
+    </para>
+
+    <para>
+     The statistics collected by <xref linkend="sql-analyze"/> for a global
+     temporary table, including per-column and extended statistics, are
+     private to the current session, since they describe its data.  Each
+     session that uses a global temporary table should therefore analyze it
+     itself (autovacuum does not process global temporary tables).
+     Per-column and extended statistics are stored in the global temporary
+     catalogs <link linkend="catalog-pg-global-temp-statistic"><structname>pg_global_temp_statistic</structname></link>
+     and <link linkend="catalog-pg-global-temp-statistic-ext-data"><structname>pg_global_temp_statistic_ext_data</structname></link>.
+     If another session changes the data type of any of the table's columns,
+     the current session's per-column statistics for the table are
+     discarded, and the table must be analyzed again.
     </para>
 
  </refsect1>

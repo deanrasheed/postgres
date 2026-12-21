@@ -42,7 +42,9 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
    <command>ANALYZE</command> collects statistics about the contents
    of tables in the database, and stores the results in the <link
    linkend="catalog-pg-statistic"><structname>pg_statistic</structname></link>
-   system catalog.  Subsequently, the query planner uses these
+   system catalog (and in <link
+   linkend="catalog-pg-global-temp-statistic"><structname>pg_global_temp_statistic</structname></link>
+   for global temporary tables).  Subsequently, the query planner uses these
    statistics to help determine the most efficient execution plans for
    queries.
   </para>
@@ -188,12 +190,16 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
 
   <para>
    <command>ANALYZE</command> of a global temporary table only examines the
-   current session's data, and only updates the table-level statistics
-   (<structfield>reltuples</structfield> and <structfield>relpages</structfield>)
-   held for the current session (see
-   <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>).
-   Per-column and extended statistics are not currently collected for global
-   temporary tables.  It takes only an <literal>ACCESS SHARE</literal> lock
+   current session's data, and only updates the statistics held for the
+   current session: the table-level statistics
+   (<structfield>reltuples</structfield> and <structfield>relpages</structfield>,
+   see
+   <link linkend="pg-global-temp-relation-info"><function>pg_global_temp_relation_info()</function></link>),
+   and the per-column and extended statistics in
+   <link linkend="catalog-pg-global-temp-statistic"><structname>pg_global_temp_statistic</structname></link>
+   and <link linkend="catalog-pg-global-temp-statistic-ext-data"><structname>pg_global_temp_statistic_ext_data</structname></link>.
+   Other sessions are unaffected, and must analyze the table themselves.
+   It takes only an <literal>ACCESS SHARE</literal> lock
    on a global temporary table, so it does not block other sessions.
    When analyzing a table with inheritance children, children that are global
    temporary tables are only included if the parent is also a global temporary
@@ -273,7 +279,8 @@ ANALYZE [ ( <replaceable class="parameter">option</replaceable> [, ...] ) ] [ <r
    is 100, but this can be adjusted up or down to trade off accuracy of
    planner estimates against the time taken for
    <command>ANALYZE</command> and the amount of space occupied in
-   <literal>pg_statistic</literal>.  In particular, setting the
+   <literal>pg_statistic</literal> and <literal>pg_global_temp_statistic</literal>.
+   In particular, setting the
    statistics target to zero disables collection of statistics for
    that column.  It might be useful to do that for columns that are
    never used as part of the <literal>WHERE</literal>, <literal>GROUP BY</literal>,

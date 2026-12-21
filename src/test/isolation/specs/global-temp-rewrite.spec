@@ -19,7 +19,8 @@ setup
 
   -- This session's global temporary relations
   CREATE VIEW gtt_used AS
-    SELECT oid::regclass AS rel, has_data FROM pg_global_temp_relations();
+    SELECT oid::regclass AS rel, has_data FROM pg_global_temp_relations()
+     WHERE oid >= 16384;  -- ignore the global temporary system catalogs
 
   -- The catalog and session-local tablespaces of gtt and its primary key
   CREATE VIEW gtt_tablespaces AS
