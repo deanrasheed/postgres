@@ -279,7 +279,7 @@ step pstate2:
 
 idx             |global_valid|global_ready|local_valid|local_ready
 ----------------+------------+------------+-----------+-----------
-gtt_parted_a_idx|t           |t           |f          |t          
+gtt_parted_a_idx|t           |t           |t          |t          
 gtt_part1_a_idx |t           |t           |t          |t          
 gtt_part2_a_idx |t           |t           |t          |t          
 (3 rows)
@@ -342,4 +342,174 @@ idx             |global_valid|global_ready|local_valid|local_ready
 gtt_part3_a_idx |t           |t           |t          |t          
 gtt_parted_a_idx|t           |t           |t          |t          
 (2 rows)
+
+
+starting permutation: pins2 ppidx1 pstate2 popen2 pstate2 preidx2 pstate2 preidx2b pstate2
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step ppidx1: CREATE INDEX gtt_parted_a_idx ON gtt_parted (a);
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |f          |f          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
+
+step popen2: SELECT pg_relation_size('gtt_parted_a_idx');
+pg_relation_size
+----------------
+               0
+(1 row)
+
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |f          |f          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
+
+step preidx2: REINDEX INDEX gtt_part1_a_idx;
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
+
+step preidx2b: REINDEX INDEX gtt_part2_a_idx;
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |t          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |t          |t          
+(3 rows)
+
+
+starting permutation: ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2
+step ponly1: CREATE INDEX gtt_parted_a_idx ON ONLY gtt_parted (a);
+step popen2: SELECT pg_relation_size('gtt_parted_a_idx');
+pg_relation_size
+----------------
+               0
+(1 row)
+
+step pidx1: CREATE INDEX gtt_part1_a_idx ON gtt_part1 (a);
+step pidx1b: CREATE INDEX gtt_part2_a_idx ON gtt_part2 (a);
+step pattach1: 
+  ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part1_a_idx;
+  ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part2_a_idx;
+
+step pstate1: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |t          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |t          |t          
+(3 rows)
+
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |t          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |t          |t          
+(3 rows)
+
+
+starting permutation: pins2 ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2 preidx2 pstate2
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step ponly1: CREATE INDEX gtt_parted_a_idx ON ONLY gtt_parted (a);
+step popen2: SELECT pg_relation_size('gtt_parted_a_idx');
+pg_relation_size
+----------------
+               0
+(1 row)
+
+step pidx1: CREATE INDEX gtt_part1_a_idx ON gtt_part1 (a);
+step pidx1b: CREATE INDEX gtt_part2_a_idx ON gtt_part2 (a);
+step pattach1: 
+  ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part1_a_idx;
+  ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part2_a_idx;
+
+step pstate1: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |t          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |t          |t          
+(3 rows)
+
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |f          |f          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
+
+step preidx2: REINDEX INDEX gtt_part1_a_idx;
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
 

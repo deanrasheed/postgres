@@ -4078,6 +4078,14 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 			CatalogTupleUpdate(pg_index, &indexTuple->t_self, indexTuple);
 
 			/*
+			 * For a global temporary partition index that was invalid in this
+			 * session, its partitioned index ancestors may now be valid in
+			 * this session.
+			 */
+			if (gtr_info != NULL && iRel->rd_rel->relispartition)
+				GlobalTempIndexValidityChanged(indexId);
+
+			/*
 			 * Invalidate the relcache for the table, so that after we commit
 			 * all sessions will refresh the table's index list.  This ensures
 			 * that if anyone misses seeing the pg_index row during this

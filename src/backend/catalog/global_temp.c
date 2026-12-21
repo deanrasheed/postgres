@@ -81,6 +81,9 @@
 #include "access/xact.h"
 #include "access/xlogutils.h"
 #include "catalog/global_temp.h"
+#include "catalog/index.h"
+#include "catalog/partition.h"
+#include "catalog/pg_inherits.h"
 #include "catalog/storage.h"
 #include "commands/tablecmds.h"
 #include "funcapi.h"
@@ -93,6 +96,7 @@
 #include "storage/subsystems.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/syscache.h"
@@ -1207,6 +1211,8 @@ SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 	}
 }
 
+static bool gtr_any_leaf_index_invalid(Oid indexId);
+
 /*
  * InitGlobalTempRelation
  *
@@ -1333,12 +1339,118 @@ InitGlobalTempRelation(Relation relation)
 			{
 				relation->rd_index->indisvalid = false;
 				relation->rd_index->indisready = false;
+
+				/*
+				 * Any partitioned index ancestors are then also invalid in
+				 * this session.
+				 */
+				if (relation->rd_rel->relispartition)
+					GlobalTempIndexValidityChanged(RelationGetRelid(relation));
 			}
 		}
 	}
 
+	/*
+	 * If it's a partitioned index, its validity in this session is derived:
+	 * it is valid if it is valid in pg_index (i.e., it has a complete set of
+	 * child indexes), and none of its leaf indexes is invalid in this
+	 * session, or will be, when it is initialized.  Recompute it every time
+	 * the relcache entry is (re)built, since it may have changed due to
+	 * changes in other sessions (completing the set of child indexes), or in
+	 * this session (an invalid leaf index being initialized or rebuilt),
+	 * which invalidate this relcache entry.
+	 */
+	if (relation->rd_rel->relkind == RELKIND_PARTITIONED_INDEX &&
+		relation->rd_index != NULL)
+	{
+		bool		isvalid;
+		GtrInfo    *gtr_info;
+
+		isvalid = get_index_catalog_isvalid(RelationGetRelid(relation)) &&
+			!gtr_any_leaf_index_invalid(RelationGetRelid(relation));
+
+		relation->rd_index->indisvalid = isvalid;
+
+		/*
+		 * If we've seen it before, update its session-local information
+		 * in-place.  This is a derived value, so it doesn't need to be
+		 * transactional.
+		 */
+		gtr_info = GetGlobalTempRelationInfo(RelationGetRelid(relation));
+		if (gtr_info != NULL)
+			gtr_info->indisvalid = isvalid;
+	}
+
 	/* Track our use of the relation, if we haven't already done so */
 	RegisterGlobalTempRelation(relation);
+}
+
+/*
+ * GlobalTempIndexValidityChanged
+ *
+ *	Invalidate the relcache entries of all the partitioned index ancestors of
+ *	a global temporary index whose validity in this session has changed, so
+ *	that their validity in this session is recomputed (see
+ *	InitGlobalTempRelation).  pg_index is not touched.
+ */
+void
+GlobalTempIndexValidityChanged(Oid indexId)
+{
+	List	   *ancestors = get_partition_ancestors(indexId);
+
+	foreach_oid(ancestorId, ancestors)
+		CacheInvalidateRelcacheByRelid(ancestorId);
+
+	list_free(ancestors);
+}
+
+/*
+ * gtr_any_leaf_index_invalid
+ *
+ *	Test whether any leaf index under a global temporary partitioned index is
+ *	invalid in this session.  A leaf index that hasn't been initialized in this
+ *	session yet will be marked invalid when it is, if its table has data (see
+ *	InitGlobalTempRelation), so treat that as invalid too.
+ */
+static bool
+gtr_any_leaf_index_invalid(Oid indexId)
+{
+	List	   *children = find_all_inheritors(indexId, NoLock, NULL);
+	bool		result = false;
+
+	foreach_oid(childId, children)
+	{
+		GtrInfo    *gtr_info;
+		Oid			heapId;
+		GtrEntry   *heap_entry;
+
+		if (get_rel_relkind(childId) != RELKIND_INDEX)
+			continue;
+
+		gtr_info = GetGlobalTempRelationInfo(childId);
+		if (gtr_info != NULL)
+		{
+			if (!gtr_info->indisvalid)
+			{
+				result = true;
+				break;
+			}
+			continue;
+		}
+
+		heapId = IndexGetRelation(childId, false);
+		heap_entry = FIND_GTR_ENTRY(heapId);
+		if (heap_entry != NULL &&
+			heap_entry->dropped_subid == InvalidSubTransactionId &&
+			gtr_storage_has_data(heap_entry))
+		{
+			result = true;
+			break;
+		}
+	}
+	list_free(children);
+
+	return result;
 }
 
 /*
@@ -2159,10 +2271,25 @@ GetEffectivePgIndexTuple(Oid indexrelid)
 	if (HeapTupleIsValid(tuple))
 	{
 		Form_pg_index index_form = (Form_pg_index) GETSTRUCT(tuple);
-		GtrInfo    *gtr_info = GetGlobalTempRelationInfo(indexrelid);
+		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(indexrelid);
 
-		if (gtr_info != NULL)
-			COPY_PG_INDEX_GTR_INFO(gtr_info, index_form);
+		if (gtr_entry != NULL &&
+			gtr_entry->dropped_subid == InvalidSubTransactionId)
+		{
+			bool		catalog_isvalid = index_form->indisvalid;
+
+			COPY_PG_INDEX_GTR_INFO(&gtr_entry->history.info, index_form);
+
+			/*
+			 * A partitioned index's validity in this session is derived from
+			 * pg_index and its leaf indexes (see InitGlobalTempRelation), so
+			 * compute it now, in case it has changed since its relcache entry
+			 * was last built.
+			 */
+			if (gtr_entry->relkind == RELKIND_PARTITIONED_INDEX)
+				index_form->indisvalid = catalog_isvalid &&
+					!gtr_any_leaf_index_invalid(indexrelid);
+		}
 	}
 	return tuple;
 }
@@ -2433,6 +2560,14 @@ pg_global_temp_index_info(PG_FUNCTION_ARGS)
 
 		values[0] = BoolGetDatum(gtr_info->indisvalid);
 		values[1] = BoolGetDatum(gtr_info->indisready);
+
+		/*
+		 * A partitioned index's local validity is derived (see
+		 * GetEffectivePgIndexTuple)
+		 */
+		if (gtr_entry->relkind == RELKIND_PARTITIONED_INDEX)
+			values[0] = BoolGetDatum(get_index_catalog_isvalid(indexrelid) &&
+									 !gtr_any_leaf_index_invalid(indexrelid));
 	}
 	else
 	{
@@ -2445,7 +2580,8 @@ pg_global_temp_index_info(PG_FUNCTION_ARGS)
 		 * state it would have if it were initialized now: if our copy of its
 		 * table already has data, it will be marked invalid and not ready
 		 * (see InitGlobalTempRelation()); otherwise its pg_index values
-		 * apply.
+		 * apply.  A partitioned index will be marked invalid if any of its
+		 * leaf indexes is, or will be, invalid in this session.
 		 */
 		tuple = SearchSysCache1(INDEXRELID, ObjectIdGetDatum(indexrelid));
 		if (!HeapTupleIsValid(tuple))
@@ -2458,10 +2594,19 @@ pg_global_temp_index_info(PG_FUNCTION_ARGS)
 		}
 		index_form = (Form_pg_index) GETSTRUCT(tuple);
 
-		heap_has_data = GlobalTempRelationHasData(index_form->indrelid);
+		if (get_rel_relkind(indexrelid) == RELKIND_PARTITIONED_INDEX)
+		{
+			values[0] = BoolGetDatum(index_form->indisvalid &&
+									 !gtr_any_leaf_index_invalid(indexrelid));
+			values[1] = BoolGetDatum(index_form->indisready);
+		}
+		else
+		{
+			heap_has_data = GlobalTempRelationHasData(index_form->indrelid);
 
-		values[0] = BoolGetDatum(index_form->indisvalid && !heap_has_data);
-		values[1] = BoolGetDatum(index_form->indisready && !heap_has_data);
+			values[0] = BoolGetDatum(index_form->indisvalid && !heap_has_data);
+			values[1] = BoolGetDatum(index_form->indisready && !heap_has_data);
+		}
 
 		ReleaseSysCache(tuple);
 	}

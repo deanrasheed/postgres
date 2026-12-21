@@ -46,6 +46,13 @@ step state1 { SELECT * FROM idx_state('gtt_b_idx'); }
 step pidx1 { CREATE INDEX gtt_part1_a_idx ON gtt_part1 (a); }
 step ppidx1 { CREATE INDEX gtt_parted_a_idx ON gtt_parted (a); }
 step p3idx1 { CREATE INDEX gtt_part3_a_idx ON gtt_part3 (a); }
+step ponly1 { CREATE INDEX gtt_parted_a_idx ON ONLY gtt_parted (a); }
+step pidx1b { CREATE INDEX gtt_part2_a_idx ON gtt_part2 (a); }
+step pattach1
+{
+  ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part1_a_idx;
+  ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part2_a_idx;
+}
 step pstate1
 {
   SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
@@ -84,6 +91,8 @@ step pstate2
   SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
 }
 step preidx2 { REINDEX INDEX gtt_part1_a_idx; }
+step preidx2b { REINDEX INDEX gtt_part2_a_idx; }
+step popen2 { SELECT pg_relation_size('gtt_parted_a_idx'); }
 step pattach2 { ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part1_a_idx; }
 step p3ins2 { INSERT INTO gtt_part3 VALUES (3, 's2 p3'); }
 step p3attach2 { ALTER TABLE gtt_parted ATTACH PARTITION gtt_part3 FOR VALUES IN (3); }
@@ -123,9 +132,11 @@ permutation ins2 idx1 state2 dropidx1 plan2 sel2
 # Partitioned indexes: s1 creates an index on a partition while s2 has data
 # in it, so it is invalid in s2.  If s2 then creates a partitioned index that
 # attaches it, the partitioned index is only marked invalid in s2, not in
-# pg_index or in other sessions.  As with permanent tables, rebuilding the
-# partition's index does not make the partitioned index valid, but attaching
-# the partition's index again does.
+# pg_index or in other sessions.  Unlike permanent tables, rebuilding the
+# partition's index makes the partitioned index valid again in s2, since a
+# partitioned index's validity in a session is derived from pg_index and the
+# validity of its leaf indexes in that session.  Attaching the partition's
+# index again is then a no-op.
 permutation pins2 pidx1 pidx2 pstate1 pstate2 preidx2 pstate2 pattach2 pstate2
 
 # Attaching a partition whose index is only invalid in s2 (because s2 had
@@ -134,3 +145,17 @@ permutation pins2 pidx1 pidx2 pstate1 pstate2 preidx2 pstate2 pattach2 pstate2
 # only, until s2 rebuilds the partition's index and attaches it again.
 permutation p3ins2 ppidx1 p3idx1 p3attach2 p3state2 pstate1 p3reidx2
             p3attachidx2 p3state2
+
+# s1 creates a partitioned index while s2 has data in the partitions: the
+# partitions' indexes are invalid in s2, and so is the partitioned index,
+# both before and after s2 opens it, until s2 rebuilds all the partitions'
+# indexes
+permutation pins2 ppidx1 pstate2 popen2 pstate2 preidx2 pstate2 preidx2b
+            pstate2
+
+# s2 opens a partitioned index while it is incomplete (invalid in pg_index),
+# then s1 completes it: it becomes valid in s2 (which has no data), but stays
+# invalid in s2 if it has data in a partition
+permutation ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2
+permutation pins2 ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2
+            preidx2 pstate2
