@@ -752,7 +752,6 @@ static ObjectAddress ATExecAttachPartition(List **wqueue, Relation rel,
 										   PartitionCmd *cmd,
 										   AlterTableUtilityContext *context);
 static void AttachPartitionEnsureIndexes(List **wqueue, Relation rel, Relation attachrel);
-static void InvalidateGlobalTempIndexAncestorsLocally(Oid indexId);
 static void QueuePartitionConstraintValidation(List **wqueue, Relation scanrel,
 											   List *partConstraint,
 											   bool validate_default);
@@ -22287,37 +22286,6 @@ ATExecAttachPartition(List **wqueue, Relation rel, PartitionCmd *cmd,
 }
 
 /*
- * InvalidateGlobalTempIndexAncestorsLocally
- *
- * Mark all the ancestors of a global temporary partition index invalid in
- * this session only, after attaching an index that is invalid locally.
- * pg_index is not touched, since other sessions may have valid indexes on
- * all partitions.
- */
-static void
-InvalidateGlobalTempIndexAncestorsLocally(Oid indexId)
-{
-	List	   *ancestors = get_partition_ancestors(indexId);
-
-	Assert(rel_is_global_temp(indexId));
-
-	foreach_oid(ancestorId, ancestors)
-	{
-		GtrInfo    *gtr_info;
-
-		gtr_info = GetGlobalTempRelationInfoForUpdate(ancestorId);
-		if (gtr_info->indisvalid)
-		{
-			gtr_info->indisvalid = false;
-			CacheInvalidateRelcacheByRelid(ancestorId);
-		}
-	}
-	list_free(ancestors);
-
-	CommandCounterIncrement();
-}
-
-/*
  * AttachPartitionEnsureIndexes
  *		subroutine for ATExecAttachPartition to create/match indexes
  *
@@ -22478,8 +22446,15 @@ AttachPartitionEnsureIndexes(List **wqueue, Relation rel, Relation attachrel)
 
 				CommandCounterIncrement();
 
+				/*
+				 * If the index is invalid in this session, its new ancestors
+				 * are too.
+				 */
 				if (!attachrelIdxRels[i]->rd_index->indisvalid)
-					InvalidateGlobalTempIndexAncestorsLocally(cldIdxId);
+				{
+					GlobalTempIndexValidityChanged(cldIdxId);
+					CommandCounterIncrement();
+				}
 				break;
 			}
 		}
@@ -23498,13 +23473,11 @@ ATExecAttachPartitionIdx(List **wqueue, Relation parentIdx, RangeVar *name)
 
 		validatePartitionedIndex(parentIdx, parentTbl);
 	}
-	else if (!parentIdx->rd_index->indisvalid ||
-			 !get_index_catalog_isvalid(RelationGetRelid(parentIdx)))
+	else if (!parentIdx->rd_index->indisvalid)
 	{
 		/*
-		 * The index is attached, but the parent is still invalid (in pg_index
-		 * or, for a global temporary index, in this session); see if it can
-		 * be validated now.
+		 * The index is attached, but the parent is still invalid; see if it
+		 * can be validated now.
 		 */
 		validatePartitionedIndex(parentIdx, parentTbl);
 	}
@@ -23551,9 +23524,7 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 	Relation	inheritsRel;
 	SysScanDesc scan;
 	ScanKeyData key;
-	int			nparts;
 	int			tuples = 0;
-	int			local_tuples = 0;
 	HeapTuple	inhTup;
 	bool		updated = false;
 
@@ -23564,12 +23535,9 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 	 * (verifying the pg_index entry for each), and if we reach the total
 	 * amount we expect, we can mark this parent index as valid.
 	 *
-	 * For a global temporary index, an index may be valid in pg_index, but
-	 * not in this session (or vice versa), so we count the indexes valid in
-	 * pg_index and those valid in this session separately.  The former
-	 * determine whether to mark the parent index valid in pg_index, and the
-	 * latter whether to mark it valid in this session.  For other indexes,
-	 * the two counts are the same.
+	 * For a global temporary index, only pg_index matters here, since its
+	 * validity in each session is derived from that and the validity of its
+	 * child indexes in that session (see InitGlobalTempRelation).
 	 */
 	inheritsRel = table_open(InheritsRelationId, AccessShareLock);
 	ScanKeyInit(&key, Anum_pg_inherits_inhparent,
@@ -23580,11 +23548,17 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 	while ((inhTup = systable_getnext(scan)) != NULL)
 	{
 		Form_pg_inherits inhForm = (Form_pg_inherits) GETSTRUCT(inhTup);
+		HeapTuple	indTup;
+		Form_pg_index indexForm;
 
-		if (get_index_catalog_isvalid(inhForm->inhrelid))
+		indTup = SearchSysCache1(INDEXRELID,
+								 ObjectIdGetDatum(inhForm->inhrelid));
+		if (!HeapTupleIsValid(indTup))
+			elog(ERROR, "cache lookup failed for index %u", inhForm->inhrelid);
+		indexForm = (Form_pg_index) GETSTRUCT(indTup);
+		if (indexForm->indisvalid)
 			tuples += 1;
-		if (get_index_isvalid(inhForm->inhrelid))
-			local_tuples += 1;
+		ReleaseSysCache(indTup);
 	}
 
 	/* Done with pg_inherits */
@@ -23593,12 +23567,9 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 
 	/*
 	 * If we found as many inherited indexes as the partitioned table has
-	 * partitions, we're good; update pg_index to set indisvalid, and likewise
-	 * the session-local value for a global temporary index.
+	 * partitions, we're good; update pg_index to set indisvalid.
 	 */
-	nparts = RelationGetPartitionDesc(partedTbl, true)->nparts;
-
-	if (tuples == nparts)
+	if (tuples == RelationGetPartitionDesc(partedTbl, true)->nparts)
 	{
 		Relation	idxRel;
 		HeapTuple	indTup;
@@ -23621,17 +23592,6 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 		heap_freetuple(indTup);
 	}
 
-	if (local_tuples == nparts && RelationIsGlobalTemp(partedIdx))
-	{
-		GtrInfo    *gtr_info;
-
-		gtr_info = GetGlobalTempRelationInfoForUpdate(RelationGetRelid(partedIdx));
-		gtr_info->indisvalid = true;
-		updated = true;
-
-		CacheInvalidateRelcache(partedIdx);
-	}
-
 	/*
 	 * If this index is in turn a partition of a larger index, validating it
 	 * might cause the parent to become valid also.  Try that.
@@ -23650,8 +23610,7 @@ validatePartitionedIndex(Relation partedIdx, Relation partedTbl)
 		parentTblId = get_partition_parent(RelationGetRelid(partedTbl), false);
 		parentIdx = relation_open(parentIdxId, AccessExclusiveLock);
 		parentTbl = relation_open(parentTblId, AccessExclusiveLock);
-		Assert(!parentIdx->rd_index->indisvalid ||
-			   RelationIsGlobalTemp(parentIdx));
+		Assert(!parentIdx->rd_index->indisvalid);
 
 		validatePartitionedIndex(parentIdx, parentTbl);
 
