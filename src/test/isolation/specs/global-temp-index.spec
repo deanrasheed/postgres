@@ -80,6 +80,7 @@ step reidxt2 { REINDEX TABLE gtt; }
 step del2 { DELETE FROM gtt; }
 step vac2 { VACUUM gtt; }
 step disc2 { DISCARD GLOBAL TEMP; }
+step trunc2 { TRUNCATE gtt; }
 step effidx2
 {
   SELECT indexrelid::regclass AS idx, indisvalid, indisready
@@ -172,3 +173,7 @@ permutation pins2 ponly1 popen2 pidx1 pidx1b pattach1 pstate1 pstate2
 # were created, even before s2 has opened them
 permutation ins2 idx1 effidx2 reidx2 effidx2
 permutation pins2 ppidx1 effidx2
+
+# TRUNCATE in s2 rebuilds its (now empty) copy of the index, so it becomes
+# valid in s2
+permutation ins2 idx1 state2 trunc2 state2 ins2more plan2 sel2

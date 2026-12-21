@@ -1911,6 +1911,31 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
 }
 
 /*
+ * truncate_lockmode
+ *
+ * Returns the lock mode to use for truncating a relation: RowExclusiveLock
+ * for a global temporary table, or AccessExclusiveLock for anything else
+ * (including an invalid OID, so that name lookup errors are reported as
+ * usual).
+ */
+static LOCKMODE
+truncate_lockmode(Oid relid)
+{
+	LOCKMODE	lockmode = AccessExclusiveLock;
+	HeapTuple	tuple;
+
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tuple))
+	{
+		if (((Form_pg_class) GETSTRUCT(tuple))->relpersistence ==
+			RELPERSISTENCE_GLOBAL_TEMP)
+			lockmode = RowExclusiveLock;
+		ReleaseSysCache(tuple);
+	}
+	return lockmode;
+}
+
+/*
  * ExecuteTruncate
  *		Executes a TRUNCATE command.
  *
@@ -1934,7 +1959,17 @@ ExecuteTruncate(TruncateStmt *stmt)
 	ListCell   *cell;
 
 	/*
-	 * Open, exclusive-lock, and check all the explicitly-specified relations
+	 * Open, exclusive-lock, and check all the explicitly-specified relations.
+	 *
+	 * Global temporary tables are an exception: they only need
+	 * RowExclusiveLock, since truncating one only affects this session's
+	 * storage, and that lock conflicts with any schema change by another
+	 * session.  Taking AccessExclusiveLock would block all other sessions
+	 * using the table.  The lock mode is chosen before locking the relation,
+	 * which is safe because a relation's persistence can never change to or
+	 * from global temporary.  If the name refers to a different relation by
+	 * the time it is locked (because of a concurrent DROP/CREATE or RENAME),
+	 * we upgrade the lock, if necessary.
 	 */
 	foreach(cell, stmt->relations)
 	{
@@ -1942,11 +1977,20 @@ ExecuteTruncate(TruncateStmt *stmt)
 		Relation	rel;
 		bool		recurse = rv->inh;
 		Oid			myrelid;
-		LOCKMODE	lockmode = AccessExclusiveLock;
+		LOCKMODE	lockmode;
+
+		myrelid = RangeVarGetRelid(rv, NoLock, true);
+		lockmode = truncate_lockmode(myrelid);
 
 		myrelid = RangeVarGetRelidExtended(rv, lockmode,
 										   0, RangeVarCallbackForTruncate,
 										   NULL);
+
+		if (lockmode != truncate_lockmode(myrelid))
+		{
+			lockmode = AccessExclusiveLock;
+			LockRelationOid(myrelid, lockmode);
+		}
 
 		/* don't throw error for "TRUNCATE foo, foo" */
 		if (list_member_oid(relids, myrelid))
@@ -1973,16 +2017,40 @@ ExecuteTruncate(TruncateStmt *stmt)
 			ListCell   *child;
 			List	   *children;
 
-			children = find_all_inheritors(myrelid, lockmode, NULL);
+			/*
+			 * Lock each child at the appropriate level for its persistence
+			 * (the children of a global temporary table may be permanent, and
+			 * vice versa).  If the parent is not global temporary, we use
+			 * AccessExclusiveLock for all children, as usual.
+			 */
+			if (lockmode == AccessExclusiveLock)
+				children = find_all_inheritors(myrelid, lockmode, NULL);
+			else
+				children = find_all_inheritors(myrelid, NoLock, NULL);
 
 			foreach(child, children)
 			{
 				Oid			childrelid = lfirst_oid(child);
+				LOCKMODE	child_lockmode = lockmode;
 
 				if (list_member_oid(relids, childrelid))
 					continue;
 
-				/* find_all_inheritors already got lock */
+				if (lockmode != AccessExclusiveLock)
+				{
+					child_lockmode = truncate_lockmode(childrelid);
+					LockRelationOid(childrelid, child_lockmode);
+
+					/* Skip the child if it was dropped concurrently */
+					if (!SearchSysCacheExists1(RELOID,
+											   ObjectIdGetDatum(childrelid)))
+					{
+						UnlockRelationOid(childrelid, child_lockmode);
+						continue;
+					}
+				}
+
+				/* find_all_inheritors or we already got the lock */
 				rel = table_open(childrelid, NoLock);
 
 				/*
@@ -1996,7 +2064,7 @@ ExecuteTruncate(TruncateStmt *stmt)
 				 */
 				if (RELATION_IS_OTHER_TEMP(rel))
 				{
-					table_close(rel, lockmode);
+					table_close(rel, child_lockmode);
 					continue;
 				}
 
@@ -2092,7 +2160,7 @@ ExecuteTruncateGuts(List *explicit_rels,
 				Oid			relid = lfirst_oid(cell);
 				Relation	rel;
 
-				rel = table_open(relid, AccessExclusiveLock);
+				rel = table_open(relid, truncate_lockmode(relid));
 				ereport(NOTICE,
 						(errmsg("truncate cascades to table \"%s\"",
 								RelationGetRelationName(rel))));
@@ -2302,8 +2370,12 @@ ExecuteTruncateGuts(List *explicit_rels,
 			toast_relid = rel->rd_rel->reltoastrelid;
 			if (OidIsValid(toast_relid))
 			{
-				Relation	toastrel = relation_open(toast_relid,
-													 AccessExclusiveLock);
+				Relation	toastrel;
+
+				toastrel = relation_open(toast_relid,
+										 RelationIsGlobalTemp(rel) ?
+										 RowExclusiveLock :
+										 AccessExclusiveLock);
 
 				RelationSetNewRelfilenumber(toastrel,
 											toastrel->rd_rel->relpersistence);
@@ -2313,6 +2385,8 @@ ExecuteTruncateGuts(List *explicit_rels,
 			/*
 			 * Reconstruct the indexes to match, and we're done.
 			 */
+			if (RelationIsGlobalTemp(rel))
+				reindex_params.options |= REINDEXOPT_GLOBAL_TEMP_ROWEXCL;
 			reindex_relation(NULL, heap_relid, REINDEX_REL_PROCESS_TOAST,
 							 &reindex_params);
 		}
@@ -2462,14 +2536,6 @@ truncate_check_rel(Oid relid, Form_pg_class reltuple)
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("\"%s\" is not a table", relname)));
-
-	/* TRUNCATE of global temporary tables is not supported yet */
-	if (reltuple->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot truncate global temporary table \"%s\"",
-					   relname),
-				errhint("Use DELETE instead."));
 
 	/*
 	 * Most system catalogs can't be truncated at all, or at least not unless

@@ -3799,12 +3799,22 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 	PGRUsage	ru0;
 	bool		progress = ((params->options & REINDEXOPT_REPORT_PROGRESS) != 0);
 	bool		set_tablespace = false;
+	LOCKMODE	heap_lockmode;
+	LOCKMODE	index_lockmode;
 
 	pg_rusage_init(&ru0);
 
 	/*
 	 * Open and lock the parent heap relation.  ShareLock is sufficient since
 	 * we only need to be sure no schema or data changes are going on.
+	 *
+	 * If REINDEXOPT_GLOBAL_TEMP_ROWEXCL is specified, the caller is
+	 * rebuilding the indexes of a global temporary table after replacing its
+	 * storage in this session (TRUNCATE), and holds only RowExclusiveLock on
+	 * it.  That is sufficient, since only this session's storage is affected,
+	 * and it conflicts with any schema change by another session.  Taking a
+	 * stronger lock here would block (or deadlock against) other sessions
+	 * using the table.
 	 */
 	heapId = IndexGetRelation(indexId,
 							  (params->options & REINDEXOPT_MISSING_OK) != 0);
@@ -3812,10 +3822,22 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 	if (!OidIsValid(heapId))
 		return;
 
-	if ((params->options & REINDEXOPT_MISSING_OK) != 0)
-		heapRelation = try_table_open(heapId, ShareLock);
+	if ((params->options & REINDEXOPT_GLOBAL_TEMP_ROWEXCL) != 0)
+	{
+		Assert(persistence == RELPERSISTENCE_GLOBAL_TEMP);
+		heap_lockmode = RowExclusiveLock;
+		index_lockmode = RowExclusiveLock;
+	}
 	else
-		heapRelation = table_open(heapId, ShareLock);
+	{
+		heap_lockmode = ShareLock;
+		index_lockmode = AccessExclusiveLock;
+	}
+
+	if ((params->options & REINDEXOPT_MISSING_OK) != 0)
+		heapRelation = try_table_open(heapId, heap_lockmode);
+	else
+		heapRelation = table_open(heapId, heap_lockmode);
 
 	/* if relation is gone, leave */
 	if (!heapRelation)
@@ -3853,9 +3875,9 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 	 * ensure that no one else is touching this particular index.
 	 */
 	if ((params->options & REINDEXOPT_MISSING_OK) != 0)
-		iRel = try_index_open(indexId, AccessExclusiveLock);
+		iRel = try_index_open(indexId, index_lockmode);
 	else
-		iRel = index_open(indexId, AccessExclusiveLock);
+		iRel = index_open(indexId, index_lockmode);
 
 	/* if index relation is gone, leave */
 	if (!iRel)
@@ -4040,11 +4062,6 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 		GtrInfo    *gtr_info;
 		bool		index_bad;
 
-		/*
-		 * For a global temporary index, we update indisvalid and indisready
-		 * in both pg_index and the session-local GtrInfo struct, so that the
-		 * changes apply to this session and all future sessions.
-		 */
 		pg_index = table_open(IndexRelationId, RowExclusiveLock);
 
 		indexTuple = SearchSysCacheCopy1(INDEXRELID,
@@ -4061,29 +4078,49 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 		index_bad = (!GetEffective_indisvalid(indexForm, gtr_info) ||
 					 !GetEffective_indisready(indexForm, gtr_info) ||
 					 !indexForm->indislive);
-		if (index_bad ||
-			(indexForm->indcheckxmin && !indexInfo->ii_BrokenHotChain))
+		if (gtr_info != NULL)
+		{
+			/*
+			 * For a global temporary index, indisvalid, indisready, and
+			 * indislive are always true in pg_index, so only the
+			 * session-local values may need updating.  If the index was bad
+			 * in this session and this session's data has broken HOT chains,
+			 * we must set indcheckxmin in pg_index, as above, but we never
+			 * clear it, since another session's data may need it.
+			 */
+			if (index_bad)
+			{
+				gtr_info->indisvalid = true;
+				gtr_info->indisready = true;
+
+				if (indexInfo->ii_BrokenHotChain && !indexForm->indcheckxmin)
+				{
+					indexForm->indcheckxmin = true;
+					CatalogTupleUpdate(pg_index, &indexTuple->t_self,
+									   indexTuple);
+				}
+
+				/*
+				 * Its partitioned index ancestors may now be valid in this
+				 * session.
+				 */
+				if (iRel->rd_rel->relispartition)
+					GlobalTempIndexValidityChanged(indexId);
+
+				CacheInvalidateRelcache(heapRelation);
+			}
+		}
+		else if (index_bad ||
+				 (indexForm->indcheckxmin && !indexInfo->ii_BrokenHotChain))
 		{
 			if (!indexInfo->ii_BrokenHotChain)
 				indexForm->indcheckxmin = false;
 			else if (index_bad)
 				indexForm->indcheckxmin = true;
 			indexForm->indisvalid = true;
-			if (gtr_info != NULL)
-				gtr_info->indisvalid = true;
 			indexForm->indisready = true;
-			if (gtr_info != NULL)
-				gtr_info->indisready = true;
 			indexForm->indislive = true;
 			CatalogTupleUpdate(pg_index, &indexTuple->t_self, indexTuple);
-
-			/*
-			 * For a global temporary partition index that was invalid in this
-			 * session, its partitioned index ancestors may now be valid in
-			 * this session.
-			 */
-			if (gtr_info != NULL && iRel->rd_rel->relispartition)
-				GlobalTempIndexValidityChanged(indexId);
 
 			/*
 			 * Invalidate the relcache for the table, so that after we commit
@@ -4166,16 +4203,22 @@ reindex_relation(const ReindexStmt *stmt, Oid relid, int flags,
 	bool		result = false;
 	ListCell   *indexId;
 	int			i;
+	LOCKMODE	lockmode;
 
 	/*
 	 * Open and lock the relation.  ShareLock is sufficient since we only need
 	 * to prevent schema and data changes in it.  The lock level used here
-	 * should match ReindexTable().
+	 * should match ReindexTable().  However, if
+	 * REINDEXOPT_GLOBAL_TEMP_ROWEXCL is specified, RowExclusiveLock is
+	 * sufficient (see reindex_index()).
 	 */
+	lockmode = (params->options & REINDEXOPT_GLOBAL_TEMP_ROWEXCL) != 0 ?
+		RowExclusiveLock : ShareLock;
+
 	if ((params->options & REINDEXOPT_MISSING_OK) != 0)
-		rel = try_table_open(relid, ShareLock);
+		rel = try_table_open(relid, lockmode);
 	else
-		rel = table_open(relid, ShareLock);
+		rel = table_open(relid, lockmode);
 
 	/* if relation is gone, leave */
 	if (!rel)

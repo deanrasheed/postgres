@@ -649,3 +649,145 @@ gtt_p2    |t          |t
 gtt_parted|t          |f       
 (5 rows)
 
+
+starting permutation: ins1 ins2 b1 sel1 trunc2 sel2 c1 sel1 used2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b1: BEGIN;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step trunc2: TRUNCATE gtt;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step c1: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel                        |has_data
+---------------------------+--------
+gtt                        |f       
+gtt_pkey                   |t       
+pg_toast.pg_toast_NNN      |f       
+pg_toast.pg_toast_NNN_index|t       
+(4 rows)
+
+
+starting permutation: ins1 ins2 b2 trunc2 ins1b sel1 sel2 c2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b2: BEGIN;
+step trunc2: TRUNCATE gtt;
+step ins1b: INSERT INTO gtt VALUES (2, 's1');
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+  2|s1 
+(2 rows)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+  2|s1 
+(2 rows)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: ins1 ins2 b1 trunc1 b2 trunc2 c1 c2 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b1: BEGIN;
+step trunc1: TRUNCATE gtt;
+step b2: BEGIN;
+step trunc2: TRUNCATE gtt;
+step c1: COMMIT;
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: insp1 insp2 b1 selp1 truncp2 selp2 c1 selp1 selp2
+step insp1: INSERT INTO gtt_parted VALUES (1, 's1 p1'), (2, 's1 p2');
+step insp2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step b1: BEGIN;
+step selp1: SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key;
+tableoid|key|val  
+--------+---+-----
+gtt_p1  |  1|s1 p1
+gtt_p2  |  2|s1 p2
+(2 rows)
+
+step truncp2: TRUNCATE gtt_parted;
+step selp2: SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key;
+tableoid|key|val
+--------+---+---
+(0 rows)
+
+step c1: COMMIT;
+step selp1: SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key;
+tableoid|key|val  
+--------+---+-----
+gtt_p1  |  1|s1 p1
+gtt_p2  |  2|s1 p2
+(2 rows)
+
+step selp2: SELECT tableoid::regclass, * FROM gtt_parted ORDER BY key;
+tableoid|key|val
+--------+---+---
+(0 rows)
+
+
+starting permutation: ins2 b1 lock1 trunc2 c1 sel2
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b1: BEGIN;
+step lock1: LOCK TABLE gtt IN ACCESS EXCLUSIVE MODE;
+step trunc2: TRUNCATE gtt; <waiting ...>
+step c1: COMMIT;
+step trunc2: <... completed>
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: ins2 b2 trunc2 drop1 c2 used2
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b2: BEGIN;
+step trunc2: TRUNCATE gtt;
+step drop1: DROP TABLE gtt; <waiting ...>
+step c2: COMMIT;
+step drop1: <... completed>
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
