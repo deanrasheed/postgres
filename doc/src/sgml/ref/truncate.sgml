@@ -125,7 +125,10 @@ TRUNCATE [ TABLE ] [ ONLY ] <replaceable class="parameter">name</replaceable> [ 
    does not block other sessions using the table, but does block schema
    changes to it.  This also applies to any inheritance children or partitions
    of the table that are global temporary tables, and to any global temporary
-   tables truncated because of <literal>CASCADE</literal>.  As with other
+   tables truncated because of <literal>CASCADE</literal>.  Likewise,
+   <literal>RESTART IDENTITY</literal> only restarts the current session's
+   state of the global temporary sequences owned by such tables, and only
+   acquires a <literal>ROW EXCLUSIVE</literal> lock on them.  As with other
    tables, the truncation is rolled back if the transaction does not commit.
   </para>
 

@@ -1,7 +1,8 @@
 
 # Copyright (c) 2026, PostgreSQL Global Development Group
 
-# This tests that the target of logical replication cannot be global temporary
+# This tests that the target of logical replication cannot be global temporary,
+# and that global temporary sequences are not published
 use strict;
 use warnings FATAL => 'all';
 use PostgreSQL::Test::Cluster;
@@ -25,13 +26,17 @@ $node_publisher->safe_psql(
 	CREATE TABLE gtt_test (a int);
 	INSERT INTO perm_test VALUES (1);
 	INSERT INTO gtt_test VALUES (1);
+	CREATE SEQUENCE gt_test_seq;
+	CREATE GLOBAL TEMP SEQUENCE gt_pub_seq;
 ));
 
-# Create same tables on subscriber, except make gtt_test global temporary
+# Create same relations on subscriber, except make gtt_test and gt_test_seq
+# global temporary
 $node_subscriber->safe_psql(
 	'postgres', qq(
 	CREATE TABLE perm_test (a int);
 	CREATE GLOBAL TEMP TABLE gtt_test (a int);
+	CREATE GLOBAL TEMP SEQUENCE gt_test_seq;
 ));
 
 # Setup logical replication on publisher
@@ -40,7 +45,16 @@ $node_publisher->safe_psql(
 	'postgres', qq(
 	CREATE PUBLICATION regress_perm_pub FOR TABLE perm_test;
 	CREATE PUBLICATION regress_gtt_pub FOR TABLE gtt_test;
+	CREATE PUBLICATION regress_seq_pub FOR ALL SEQUENCES;
 ));
+
+# Global temporary sequences are not published
+is( $node_publisher->safe_psql(
+		'postgres',
+		"SELECT string_agg(sequencename, ',' ORDER BY sequencename) FROM pg_publication_sequences WHERE pubname = 'regress_seq_pub'"
+	),
+	'gt_test_seq',
+	'global temporary sequence is not published');
 
 # Setup logical replication for GTT on subscriber -- should fail
 my ($ret, $stdout, $stderr) = $node_subscriber->psql(
@@ -53,6 +67,18 @@ like(
 	qr/ERROR:  cannot use relation "public\.gtt_test" as logical replication target
 .*DETAIL:  This operation is not supported for global temporary relations\./,
 	"could not use global temporary table as subscriber");
+
+# Likewise for global temporary sequence
+($ret, $stdout, $stderr) = $node_subscriber->psql(
+	'postgres', qq(
+		CREATE SUBSCRIPTION regress_sub
+			CONNECTION '$publisher_connstr' PUBLICATION regress_seq_pub;
+));
+like(
+	$stderr,
+	qr/ERROR:  cannot use relation "public\.gt_test_seq" as logical replication target
+.*DETAIL:  This operation is not supported for global temporary relations\./,
+	"could not use global temporary sequence as subscriber");
 
 # Setup logical replication for permanent table -- OK
 $node_subscriber->safe_psql(
@@ -70,6 +96,16 @@ like(
 	qr/ERROR:  cannot use relation "public\.gtt_test" as logical replication target
 .*DETAIL:  This operation is not supported for global temporary relations\./,
 	"could not use global temporary table as subscriber");
+
+# Likewise for global temporary sequence
+($ret, $stdout, $stderr) =
+  $node_subscriber->psql('postgres',
+	"ALTER SUBSCRIPTION regress_sub SET PUBLICATION regress_seq_pub;");
+like(
+	$stderr,
+	qr/ERROR:  cannot use relation "public\.gt_test_seq" as logical replication target
+.*DETAIL:  This operation is not supported for global temporary relations\./,
+	"could not use global temporary sequence as subscriber");
 
 # Replace the subscriber table with a permanent one and try again
 $node_subscriber->safe_psql(

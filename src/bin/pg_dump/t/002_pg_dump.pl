@@ -5244,6 +5244,69 @@ my %tests = (
 		},
 	},
 
+	'CREATE GLOBAL TEMP SEQUENCE regress_pg_dump_gtt_seq' => {
+		create_sql => '
+			CREATE GLOBAL TEMP SEQUENCE dump_test.regress_pg_dump_gtt_seq START 5;
+			SELECT nextval(\'dump_test.regress_pg_dump_gtt_seq\');',
+		regexp => qr/^
+			\QCREATE GLOBAL TEMP SEQUENCE dump_test.regress_pg_dump_gtt_seq\E
+			\n\s+\QSTART WITH 5\E
+			/xm,
+		like => {
+			%full_runs, %dump_test_schema_runs, section_pre_data => 1,
+		},
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	# The state of a global temporary sequence is never dumped
+	'SETVAL regress_pg_dump_gtt_seq' => {
+		regexp => qr/^
+			\QSELECT pg_catalog.setval('dump_test.regress_pg_dump_gtt_seq'\E
+			/xm,
+		like => {},
+	},
+
+	'CREATE GLOBAL TEMP TABLE regress_pg_dump_gtt_ident' => {
+		create_sql => '
+			CREATE GLOBAL TEMP TABLE dump_test.regress_pg_dump_gtt_ident (
+				a int GENERATED ALWAYS AS IDENTITY, b serial);
+			INSERT INTO dump_test.regress_pg_dump_gtt_ident DEFAULT VALUES;',
+		regexp => qr/^
+			\QALTER TABLE dump_test.regress_pg_dump_gtt_ident ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY (\E\n
+			\s+\QSEQUENCE NAME dump_test.regress_pg_dump_gtt_ident_a_seq\E\n
+			\s+\QSTART WITH 1\E\n
+			\s+\QINCREMENT BY 1\E\n
+			\s+\QNO MINVALUE\E\n
+			\s+\QNO MAXVALUE\E\n
+			\s+\QCACHE 1\E\n
+			\);
+			/xm,
+		like => {
+			%full_runs, %dump_test_schema_runs, section_pre_data => 1,
+		},
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
+	'CREATE GLOBAL TEMP SEQUENCE regress_pg_dump_gtt_ident_b_seq' => {
+		regexp => qr/^
+			\QCREATE GLOBAL TEMP SEQUENCE dump_test.regress_pg_dump_gtt_ident_b_seq\E
+			\n\s+\QAS integer\E
+			/xm,
+		like => {
+			%full_runs, %dump_test_schema_runs, section_pre_data => 1,
+		},
+		unlike => {
+			exclude_dump_test_schema => 1,
+			only_dump_measurement => 1,
+		},
+	},
+
 	'CREATE GLOBAL TEMP TABLE regress_pg_dump_gtt_oc_pr ON COMMIT PRESERVE ROWS'
 	  => {
 		create_sql => '

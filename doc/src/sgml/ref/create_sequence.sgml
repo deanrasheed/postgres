@@ -21,7 +21,7 @@ PostgreSQL documentation
 
  <refsynopsisdiv>
 <synopsis>
-CREATE [ { TEMPORARY | TEMP } | UNLOGGED ] SEQUENCE [ IF NOT EXISTS ] <replaceable class="parameter">name</replaceable>
+CREATE [ [ GLOBAL | LOCAL ] { TEMPORARY | TEMP } | UNLOGGED ] SEQUENCE [ IF NOT EXISTS ] <replaceable class="parameter">name</replaceable>
     [ AS <replaceable class="parameter">data_type</replaceable> ]
     [ INCREMENT [ BY ] <replaceable class="parameter">increment</replaceable> ]
     [ MINVALUE <replaceable class="parameter">minvalue</replaceable> | NO MINVALUE ] [ MAXVALUE <replaceable class="parameter">maxvalue</replaceable> | NO MAXVALUE ]
@@ -46,8 +46,8 @@ CREATE [ { TEMPORARY | TEMP } | UNLOGGED ] SEQUENCE [ IF NOT EXISTS ] <replaceab
   <para>
    If a schema name is given then the sequence is created in the
    specified schema.  Otherwise it is created in the current schema.
-   Temporary sequences exist in a special schema, so a schema name cannot be
-   given when creating a temporary sequence.
+   Local temporary sequences exist in a special schema, so a schema name
+   cannot be given when creating a local temporary sequence.
    The sequence name must be distinct from the name of any other relation
    (table, sequence, index, view, materialized view, or foreign table) in
    the same schema.
@@ -82,14 +82,41 @@ SELECT * FROM <replaceable>name</replaceable>;
 
   <variablelist>
    <varlistentry>
-    <term><literal>TEMPORARY</literal> or <literal>TEMP</literal></term>
+    <term><literal>[ GLOBAL | LOCAL ] { TEMPORARY | TEMP }</literal></term>
     <listitem>
      <para>
-      If specified, the sequence object is created only for this
+      If specified, the sequence is created as a temporary sequence.
+      Temporary sequences may be either global or local.  If neither
+      <literal>GLOBAL</literal> nor <literal>LOCAL</literal> is specified,
+      then local is assumed.
+     </para>
+
+     <para>
+      A local temporary sequence object is created only for this
       session, and is automatically dropped on session exit.  Existing
       permanent sequences with the same name are not visible (in this
       session) while the temporary sequence exists, unless they are
       referenced with schema-qualified names.
+     </para>
+
+     <para>
+      A global temporary sequence is created in the current schema by
+      default, or some other schema, if a schema-qualified name is used, but
+      not in the temporary schema used for local temporary sequences.  Its
+      definition is persistent and visible to all sessions, but its state is
+      session-local: each session that uses the sequence starts from the
+      sequence's start value, and the values it returns are independent of
+      those returned in other sessions, so they are not unique across
+      sessions.  Changing the sequence's state with
+      <function>nextval</function>, <function>setval</function>,
+      <command>ALTER SEQUENCE ... RESTART</command>, or
+      <command>TRUNCATE ... RESTART IDENTITY</command> only affects the
+      current session, but other changes to the sequence's definition, made
+      with <command>ALTER SEQUENCE</command>, affect all sessions.  On a hot
+      standby server, global temporary sequences can be read, but always have
+      their initial state, since <function>nextval</function> and
+      <function>setval</function> cannot be used there.  Identity and serial
+      columns of a global temporary table use global temporary sequences.
      </para>
     </listitem>
    </varlistentry>
@@ -287,6 +314,11 @@ SELECT * FROM <replaceable>name</replaceable>;
    counter; but this solution is much more expensive than sequence
    objects, especially if many transactions need sequence numbers
    concurrently.
+  </para>
+
+  <para>
+   The rest of this section does not apply to global temporary sequences,
+   whose state is session-local.
   </para>
 
   <para>

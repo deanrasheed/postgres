@@ -1281,7 +1281,7 @@ InsertPgClassTuple(Relation pg_class_desc,
 
 	/* If it's a global temporary relation, track our use of it */
 	if (RelationIsGlobalTemp(new_rel_desc))
-		RegisterGlobalTempRelation(new_rel_desc);
+		RegisterGlobalTempRelation(new_rel_desc, true);
 }
 
 /* --------------------------------
