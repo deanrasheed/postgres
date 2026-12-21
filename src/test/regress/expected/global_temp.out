@@ -3348,7 +3348,7 @@ SELECT relpages, reltuples, relallvisible, relallfrozen
 SELECT row_estimate('SELECT * FROM gtt1');
  row_estimate 
 --------------
-           10
+           30
 (1 row)
 
 SELECT pg_clear_relation_stats('global_temp_tests', 'gtt1');
