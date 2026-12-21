@@ -639,10 +639,16 @@ UpdateIndexRelation(Oid indexoid,
 	/*
 	 * Build a pg_index tuple.
 	 *
-	 * For an index on a global temporary table, we always set indisvalid and
-	 * indisready true in pg_index, since those are the defaults we want when
-	 * opening the index, unless a session-local override applies.
+	 * For an index on a global temporary table, indisvalid and indisready in
+	 * pg_index are the values a session starts with, before any session-local
+	 * override.  CREATE INDEX CONCURRENTLY isn't supported, so a leaf index
+	 * is always valid and ready here.  A partitioned index may be invalid, if
+	 * it doesn't yet have a complete set of child indexes (ON ONLY), which is
+	 * the same for all sessions.  Whether the child indexes are valid in any
+	 * particular session is tracked locally, and never affects pg_index.
 	 */
+	Assert(relpersistence != RELPERSISTENCE_GLOBAL_TEMP || isready);
+
 	values[Anum_pg_index_indexrelid - 1] = ObjectIdGetDatum(indexoid);
 	values[Anum_pg_index_indrelid - 1] = ObjectIdGetDatum(heapoid);
 	values[Anum_pg_index_indnatts - 1] = Int16GetDatum(indexInfo->ii_NumIndexAttrs);
@@ -653,11 +659,9 @@ UpdateIndexRelation(Oid indexoid,
 	values[Anum_pg_index_indisexclusion - 1] = BoolGetDatum(isexclusion);
 	values[Anum_pg_index_indimmediate - 1] = BoolGetDatum(immediate);
 	values[Anum_pg_index_indisclustered - 1] = BoolGetDatum(false);
-	values[Anum_pg_index_indisvalid - 1] =
-		BoolGetDatum(relpersistence == RELPERSISTENCE_GLOBAL_TEMP ? true : isvalid);
+	values[Anum_pg_index_indisvalid - 1] = BoolGetDatum(isvalid);
 	values[Anum_pg_index_indcheckxmin - 1] = BoolGetDatum(false);
-	values[Anum_pg_index_indisready - 1] =
-		BoolGetDatum(relpersistence == RELPERSISTENCE_GLOBAL_TEMP ? true : isready);
+	values[Anum_pg_index_indisready - 1] = BoolGetDatum(isready);
 	values[Anum_pg_index_indislive - 1] = BoolGetDatum(true);
 	values[Anum_pg_index_indisreplident - 1] = BoolGetDatum(false);
 	values[Anum_pg_index_indkey - 1] = PointerGetDatum(indkey);

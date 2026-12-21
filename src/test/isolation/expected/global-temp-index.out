@@ -299,3 +299,47 @@ gtt_part1_a_idx |t           |t           |t          |t
 gtt_part2_a_idx |t           |t           |t          |t          
 (3 rows)
 
+
+starting permutation: p3ins2 ppidx1 p3idx1 p3attach2 p3state2 pstate1 p3reidx2 p3attachidx2 p3state2
+step p3ins2: INSERT INTO gtt_part3 VALUES (3, 's2 p3');
+step ppidx1: CREATE INDEX gtt_parted_a_idx ON gtt_parted (a);
+step p3idx1: CREATE INDEX gtt_part3_a_idx ON gtt_part3 (a);
+step p3attach2: ALTER TABLE gtt_parted ATTACH PARTITION gtt_part3 FOR VALUES IN (3);
+step p3state2: 
+  SELECT c.relname AS idx, s.*
+    FROM pg_class c, idx_state(c.oid) s
+   WHERE c.relname ~ '^gtt_part(ed|3)_a_idx' ORDER BY 1;
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_part3_a_idx |t           |t           |f          |f          
+gtt_parted_a_idx|t           |t           |f          |t          
+(2 rows)
+
+step pstate1: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |t          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |t          |t          
+(3 rows)
+
+step p3reidx2: REINDEX INDEX gtt_part3_a_idx;
+step p3attachidx2: ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part3_a_idx;
+step p3state2: 
+  SELECT c.relname AS idx, s.*
+    FROM pg_class c, idx_state(c.oid) s
+   WHERE c.relname ~ '^gtt_part(ed|3)_a_idx' ORDER BY 1;
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_part3_a_idx |t           |t           |t          |t          
+gtt_parted_a_idx|t           |t           |t          |t          
+(2 rows)
+

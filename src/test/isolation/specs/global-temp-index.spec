@@ -12,6 +12,7 @@ setup
   CREATE GLOBAL TEMP TABLE gtt_parted (a int, b text) PARTITION BY LIST (a);
   CREATE GLOBAL TEMP TABLE gtt_part1 PARTITION OF gtt_parted FOR VALUES IN (1);
   CREATE GLOBAL TEMP TABLE gtt_part2 PARTITION OF gtt_parted FOR VALUES IN (2);
+  CREATE GLOBAL TEMP TABLE gtt_part3 (a int, b text);
 
   -- Index state in pg_index and in this session, and the number of rows
   -- found by an index scan using it (NULL if it can't be used)
@@ -31,7 +32,7 @@ setup
 teardown
 {
   DROP FUNCTION idx_state(regclass);
-  DROP TABLE gtt, gtt_parted;
+  DROP TABLE gtt, gtt_parted, gtt_part3;
 }
 
 session s1
@@ -43,6 +44,8 @@ step dropidx1 { DROP INDEX gtt_b_idx; }
 step sel1 { SELECT * FROM gtt WHERE b = 's1 row 5'; }
 step state1 { SELECT * FROM idx_state('gtt_b_idx'); }
 step pidx1 { CREATE INDEX gtt_part1_a_idx ON gtt_part1 (a); }
+step ppidx1 { CREATE INDEX gtt_parted_a_idx ON gtt_parted (a); }
+step p3idx1 { CREATE INDEX gtt_part3_a_idx ON gtt_part3 (a); }
 step pstate1
 {
   SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
@@ -82,6 +85,16 @@ step pstate2
 }
 step preidx2 { REINDEX INDEX gtt_part1_a_idx; }
 step pattach2 { ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part1_a_idx; }
+step p3ins2 { INSERT INTO gtt_part3 VALUES (3, 's2 p3'); }
+step p3attach2 { ALTER TABLE gtt_parted ATTACH PARTITION gtt_part3 FOR VALUES IN (3); }
+step p3reidx2 { REINDEX INDEX gtt_part3_a_idx; }
+step p3attachidx2 { ALTER INDEX gtt_parted_a_idx ATTACH PARTITION gtt_part3_a_idx; }
+step p3state2
+{
+  SELECT c.relname AS idx, s.*
+    FROM pg_class c, idx_state(c.oid) s
+   WHERE c.relname ~ '^gtt_part(ed|3)_a_idx' ORDER BY 1;
+}
 
 # s2 has no data when the index is created: it gets a valid empty index,
 # maintained by later inserts
@@ -114,3 +127,10 @@ permutation ins2 idx1 state2 dropidx1 plan2 sel2
 # partition's index does not make the partitioned index valid, but attaching
 # the partition's index again does.
 permutation pins2 pidx1 pidx2 pstate1 pstate2 preidx2 pstate2 pattach2 pstate2
+
+# Attaching a partition whose index is only invalid in s2 (because s2 had
+# data when s1 built it) reuses that index rather than creating a new one
+# visible to all sessions, and the partitioned index becomes invalid in s2
+# only, until s2 rebuilds the partition's index and attaches it again.
+permutation p3ins2 ppidx1 p3idx1 p3attach2 p3state2 pstate1 p3reidx2
+            p3attachidx2 p3state2

@@ -723,8 +723,8 @@ ALTER TABLE gtt_parted DETACH PARTITION gtt_part2;
 DROP TABLE perm_parted, gtt_parted, gtt_part2, gtt_part3, perm_part,
            perm_parent, gtt_parent CASCADE;
 
--- Partitioned indexes: pg_index.indisvalid is always true, and the
--- session-local override reflects the true valid state of the index
+-- Partitioned indexes: a session-local copy of indisvalid is kept, and
+-- updated together with pg_index when a partitioned index becomes valid
 CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1);
 CREATE GLOBAL TEMP TABLE gtt1_p2 PARTITION OF gtt1 FOR VALUES IN (2);
@@ -754,8 +754,11 @@ SELECT * FROM gtt1_index_info ORDER BY 1;
 DROP VIEW gtt1_index_info;
 DROP TABLE gtt1;
 
--- A partitioned index attaching an index that is invalid is also invalid,
--- but only locally; all indexes remain valid in pg_index
+-- pg_index.indisvalid for a partitioned index reflects whether it has a
+-- complete set of child indexes, which is the same in all sessions, so a
+-- partitioned index created ON ONLY is invalid in pg_index, and in new
+-- sessions, until all its partitions have attached indexes.  A partitioned
+-- index attaching such an index is invalid in pg_index too.
 CREATE GLOBAL TEMP TABLE gtt1 (a int) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt1_p1 PARTITION OF gtt1 FOR VALUES IN (1, 2)
   PARTITION BY LIST (a);
@@ -766,6 +769,21 @@ SELECT c.relname, i.indisvalid AS global_valid, t.indisvalid AS local_valid
   FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid,
        LATERAL pg_global_temp_index_info(c.oid) t
  WHERE c.relname ~ '^gtt1' ORDER BY 1;
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT c.relname, i.indisvalid AS global_valid, t.indisvalid AS local_valid
+  FROM pg_class c JOIN pg_index i ON i.indexrelid = c.oid,
+       LATERAL pg_global_temp_index_info(c.oid) t
+ WHERE c.relname ~ '^gtt1' ORDER BY 1;
+CREATE UNIQUE INDEX gtt1_p1_a_key ON ONLY gtt1_p1 (a);
+CREATE GLOBAL TEMP TABLE gtt1_fk (a int REFERENCES gtt1_p1 (a)); -- fails
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+\d gtt1_p1
+CREATE GLOBAL TEMP TABLE gtt1_fk (a int REFERENCES gtt1_p1 (a)); -- fails
+DROP INDEX gtt1_p1_a_key;
 CREATE INDEX gtt1_p1_1_a_idx ON gtt1_p1_1 (a);
 ALTER INDEX gtt1_p1_a_idx ATTACH PARTITION gtt1_p1_1_a_idx;
 SELECT c.relname, i.indisvalid AS global_valid, t.indisvalid AS local_valid
