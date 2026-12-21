@@ -96,6 +96,8 @@ step del2 { DELETE FROM gtt; }
 step vac2 { VACUUM gtt; }
 step disc2 { DISCARD GLOBAL TEMP; }
 step trunc2 { TRUNCATE gtt; }
+step repack2 { REPACK gtt; }
+step clus2 { CLUSTER gtt USING gtt_b_idx; }
 step effidx2
 {
   SELECT indexrelid::regclass AS idx, indisvalid, indisready
@@ -192,6 +194,10 @@ permutation pins2 ppidx1 effidx2
 # TRUNCATE in s2 rebuilds its (now empty) copy of the index, so it becomes
 # valid in s2
 permutation ins2 idx1 state2 trunc2 state2 ins2more plan2 sel2
+
+# REPACK in s2 rebuilds all its indexes, so the index becomes valid in s2.
+# CLUSTER cannot use the index while it is invalid in s2.
+permutation ins2 idx1 clus2 repack2 state2 plan2 sel2 clus2 state2
 
 # s2 has opened the table, but has no data, when s1 adds a primary key, and s2
 # then first uses the index in a transaction that rolls back: the index

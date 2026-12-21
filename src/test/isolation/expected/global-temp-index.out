@@ -592,6 +592,39 @@ step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
 (1 row)
 
 
+starting permutation: ins2 idx1 clus2 repack2 state2 plan2 sel2 clus2 state2
+step ins2: INSERT INTO gtt SELECT x, 's2 row ' || x FROM generate_series(1, 10) x;
+step idx1: CREATE INDEX gtt_b_idx ON gtt (b);
+step clus2: CLUSTER gtt USING gtt_b_idx;
+ERROR:  cannot cluster on invalid index "gtt_b_idx"
+step repack2: REPACK gtt;
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |t          |t          
+(1 row)
+
+step plan2: EXPLAIN (COSTS OFF) SELECT * FROM gtt WHERE b = 's2 row 5';
+QUERY PLAN                          
+------------------------------------
+Index Scan using gtt_b_idx on gtt   
+  Index Cond: (b = 's2 row 5'::text)
+(2 rows)
+
+step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
+a|b       
+-+--------
+5|s2 row 5
+(1 row)
+
+step clus2: CLUSTER gtt USING gtt_b_idx;
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |t          |t          
+(1 row)
+
+
 starting permutation: open2 pk1 b2 ins2 r2 pkstate2 ins2 ins2dup
 step open2: SELECT count(*) FROM gtt;
 count

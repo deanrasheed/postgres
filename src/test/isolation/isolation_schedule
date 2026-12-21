@@ -145,4 +145,5 @@ test: drop-owned-grant
 test: global-temp
 test: global-temp-ddl
 test: global-temp-index
+test: global-temp-rewrite
 test: vacuum-global-temp
