@@ -2102,11 +2102,16 @@ swap_relation_files(Oid r1, Oid r2, bool target_is_pg_class,
  * session-local size statistics are swapped too, and r1's session-local
  * relfrozenxid and relminmxid are set to frozenXid and cutoffMulti.
  *
+ * The exception is the access method, which can be changed by ALTER TABLE
+ * ... SET ACCESS METHOD, if no other session has data in the table.  In that
+ * case, relam is swapped in pg_class, as swap_relation_files() does.
+ *
  * Anything else that swap_relation_files() might change in pg_class must not
- * differ: the relations must both be global temporary, with the same access
- * method, and if they have toast tables, they must be swapped by content.
- * (make_new_heap() always gives the transient table a toast table if a
- * global temporary table has one, so that is always possible.)
+ * differ: the relations must both be global temporary, and if they have toast
+ * tables, they must be swapped by content.  (make_new_heap() always gives the
+ * transient table a toast table if a global temporary table has one, and
+ * ALTER TABLE gives the old table one before rewriting it if the new table
+ * needs one, so that is always possible.)
  */
 static void
 swap_global_temp_relation_files(Oid r1, Oid r2,
@@ -2139,9 +2144,6 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 	if (relform1->relpersistence != RELPERSISTENCE_GLOBAL_TEMP ||
 		relform2->relpersistence != RELPERSISTENCE_GLOBAL_TEMP)
 		elog(ERROR, "cannot change persistence of global temporary relation \"%s\"",
-			 NameStr(relform1->relname));
-	if (relform1->relam != relform2->relam)
-		elog(ERROR, "cannot change access method of global temporary relation \"%s\"",
 			 NameStr(relform1->relname));
 	if (!swap_toast_by_content &&
 		(relform1->reltoastrelid || relform2->reltoastrelid))
@@ -2198,9 +2200,51 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 	relation_close(rel1, NoLock);
 	relation_close(rel2, NoLock);
 
-	/* No pg_class update, but we still need relcache invals */
-	CacheInvalidateRelcacheByTuple(reltup1);
-	CacheInvalidateRelcacheByTuple(reltup2);
+	if (relform1->relam != relform2->relam)
+	{
+		Relation	relRelation;
+		Oid			relam1 = relform1->relam;
+		Oid			relam2 = relform2->relam;
+
+		/*
+		 * ALTER TABLE ... SET ACCESS METHOD.  Unlike the other fields, the
+		 * access method must be changed in pg_class, since it applies to all
+		 * sessions.  The caller has checked that no other session has data in
+		 * the table, and holds AccessExclusiveLock on it, so this is safe.
+		 */
+		Assert(CheckRelationOidLockedByMe(r1, AccessExclusiveLock, false));
+
+		relform1->relam = relam2;
+		relform2->relam = relam1;
+
+		relRelation = table_open(RelationRelationId, RowExclusiveLock);
+		CatalogTupleUpdate(relRelation, &reltup1->t_self, reltup1);
+		CatalogTupleUpdate(relRelation, &reltup2->t_self, reltup2);
+		table_close(relRelation, RowExclusiveLock);
+
+		/* TOAST tables have no dependency on their access method */
+		if (relform1->relkind != RELKIND_TOASTVALUE)
+		{
+			if (changeDependencyFor(RelationRelationId, r1,
+									AccessMethodRelationId,
+									relam1, relam2) != 1)
+				elog(ERROR, "could not change access method dependency for relation \"%s.%s\"",
+					 get_namespace_name(get_rel_namespace(r1)),
+					 get_rel_name(r1));
+			if (changeDependencyFor(RelationRelationId, r2,
+									AccessMethodRelationId,
+									relam2, relam1) != 1)
+				elog(ERROR, "could not change access method dependency for relation \"%s.%s\"",
+					 get_namespace_name(get_rel_namespace(r2)),
+					 get_rel_name(r2));
+		}
+	}
+	else
+	{
+		/* No pg_class update, but we still need relcache invals */
+		CacheInvalidateRelcacheByTuple(reltup1);
+		CacheInvalidateRelcacheByTuple(reltup2);
+	}
 
 	/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
 	UpdateGlobalTempFrozenXids();
