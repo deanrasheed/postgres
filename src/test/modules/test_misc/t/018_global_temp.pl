@@ -274,5 +274,24 @@ foreach my $in_xact (0, 1)
 	$session->quit;
 }
 
+# A session's temporary tables are removed when it exits, even if that also
+# involves deleting statistics from the global temporary system catalogs,
+# because another session made them stale.
+$session = $node->background_psql('postgres');
+$session->query_safe(
+	q(CREATE TEMP TABLE temp_exit (a int);
+	  INSERT INTO gtt VALUES (1, 'x'); ANALYZE gtt; TRUNCATE gtt;));
+$log_offset = -s $node->logfile;
+$node->safe_psql('postgres',
+	'ALTER TABLE gtt ALTER COLUMN b TYPE int USING 1;');
+$session->quit;
+wait_for_no_other_backends();
+is( $node->safe_psql(
+		'postgres',
+		q(SELECT count(*) FROM pg_class WHERE relname = 'temp_exit';)),
+	'0',
+	'temporary table removed at session exit');
+ok(!$node->log_contains('FATAL', $log_offset), 'no errors at session exit');
+
 $node->stop;
 done_testing();

@@ -39,6 +39,13 @@ typedef struct GtrInfo
 	/* pg_index info */
 	bool		indisvalid;		/* is the index valid in this session? */
 	bool		indisready;		/* is the index ready for inserts? */
+
+	/* column statistics info (see SetGlobalTempRelationStatsVersion()) */
+	AttrNumber	stats_natts;	/* number of attributes when column stats were
+								 * last stored, or 0 if there are none (or
+								 * only stale ones that have been deleted) */
+	XLogRecPtr	stats_attversion;	/* attversion of attribute stats_natts
+									 * when column stats were last stored */
 } GtrInfo;
 
 /*
@@ -86,6 +93,10 @@ extern void AtProcExit_GlobalTempRelation(void);
 extern bool GlobalTempRelationHasData(Oid relid);
 extern bool OtherSessionHasGlobalTempData(Oid relid);
 extern List *GetAllGlobalTempRelationsWithData(Oid dbId);
+extern void SetGlobalTempRelationStatsVersion(Oid relid);
+extern bool GlobalTempRelationStatsAreValid(Oid relid);
+extern void GlobalTempRelationColumnTypeChanged(Oid relid, AttrNumber attnum,
+												XLogRecPtr attversion);
 extern GtrInfo *GetGlobalTempRelationInfo(Oid relid);
 extern GtrInfo *GetGlobalTempRelationInfoForUpdate(Oid relid);
 extern GtrInfo *GetGlobalTempRelationInfoForInPlaceUpdate(Oid relid);

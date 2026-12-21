@@ -22,6 +22,7 @@
 #include "catalog/namespace.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_global_temp_statistic_ext_data.h"
 #include "catalog/pg_operator.h"
 #include "catalog/pg_statistic_ext.h"
 #include "catalog/pg_statistic_ext_data.h"
@@ -126,7 +127,7 @@ static bool extended_statistics_update(FunctionCallInfo fcinfo);
 
 static HeapTuple get_pg_statistic_ext(Relation pg_stext, Oid nspoid,
 									  const char *stxname);
-static bool delete_pg_statistic_ext_data(Oid stxoid, bool inherited);
+static bool delete_pg_statistic_ext_data(Oid relid, Oid stxoid, bool inherited);
 
 /*
  * Track the extended statistics kinds expected for a pg_statistic_ext
@@ -141,7 +142,8 @@ typedef struct
 } StakindFlags;
 
 static void expand_stxkind(HeapTuple tup, StakindFlags *enabled);
-static void upsert_pg_statistic_ext_data(const Datum *values,
+static void upsert_pg_statistic_ext_data(Oid relid,
+										 const Datum *values,
 										 const bool *nulls,
 										 const bool *replaces);
 
@@ -266,16 +268,17 @@ expand_stxkind(HeapTuple tup, StakindFlags *enabled)
  * Perform the actual storage of a pg_statistic_ext_data tuple.
  */
 static void
-upsert_pg_statistic_ext_data(const Datum *values, const bool *nulls,
-							 const bool *replaces)
+upsert_pg_statistic_ext_data(Oid relid, const Datum *values,
+							 const bool *nulls, const bool *replaces)
 {
 	Relation	pg_stextdata;
+	SysCacheIdentifier cacheId;
 	HeapTuple	stxdtup;
 	HeapTuple	newtup;
 
-	pg_stextdata = table_open(StatisticExtDataRelationId, RowExclusiveLock);
+	pg_stextdata = open_pg_statistic_ext_data(relid, true, &cacheId);
 
-	stxdtup = SearchSysCache2(STATEXTDATASTXOID,
+	stxdtup = SearchSysCache2(cacheId,
 							  values[Anum_pg_statistic_ext_data_stxoid - 1],
 							  values[Anum_pg_statistic_ext_data_stxdinherit - 1]);
 
@@ -397,7 +400,6 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 	relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
 									 ShareUpdateExclusiveLock, 0,
 									 RangeVarCallbackForStats, &locked_table);
-	stats_reject_global_temp(relid);
 
 	/*
 	 * Parsing the MCV and expression inputs below can run user-defined code
@@ -774,7 +776,7 @@ extended_statistics_update(FunctionCallInfo fcinfo)
 				errmsg("could not restore extended statistics object \"%s.%s\": it was dropped during the import",
 					   nspname, stxname));
 
-	upsert_pg_statistic_ext_data(values, nulls, replaces);
+	upsert_pg_statistic_ext_data(relid, values, nulls, replaces);
 
 cleanup:
 	relation_close(targetrel, NoLock);
@@ -1716,14 +1718,19 @@ exprs_error:
  * row and "inherited" pair.
  */
 static bool
-delete_pg_statistic_ext_data(Oid stxoid, bool inherited)
+delete_pg_statistic_ext_data(Oid relid, Oid stxoid, bool inherited)
 {
-	Relation	sed = table_open(StatisticExtDataRelationId, RowExclusiveLock);
+	Relation	sed;
+	SysCacheIdentifier cacheId;
 	HeapTuple	oldtup;
 	bool		result = false;
 
+	sed = open_pg_statistic_ext_data(relid, false, &cacheId);
+	if (sed == NULL)
+		return false;
+
 	/* Is there already a pg_statistic_ext_data tuple for this attribute? */
-	oldtup = SearchSysCache2(STATEXTDATASTXOID,
+	oldtup = SearchSysCache2(cacheId,
 							 ObjectIdGetDatum(stxoid),
 							 BoolGetDatum(inherited));
 
@@ -1816,7 +1823,6 @@ pg_clear_extended_stats(PG_FUNCTION_ARGS)
 	relid = RangeVarGetRelidExtended(makeRangeVar(relnspname, relname, -1),
 									 ShareUpdateExclusiveLock, 0,
 									 RangeVarCallbackForStats, &locked_table);
-	stats_reject_global_temp(relid);
 
 	/* Now check if the namespace of the stats object exists. */
 	nspoid = get_namespace_oid(nspname, true);
@@ -1859,7 +1865,7 @@ pg_clear_extended_stats(PG_FUNCTION_ARGS)
 		PG_RETURN_VOID();
 	}
 
-	delete_pg_statistic_ext_data(stxform->oid, inherited);
+	delete_pg_statistic_ext_data(relid, stxform->oid, inherited);
 	heap_freetuple(tup);
 
 	table_close(pg_stext, RowExclusiveLock);

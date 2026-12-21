@@ -361,7 +361,10 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
             WHEN stakind4 = 7 THEN stavalues4
             WHEN stakind5 = 7 THEN stavalues5
             END AS range_bounds_histogram
-    FROM pg_statistic s JOIN pg_class c ON (c.oid = s.starelid)
+    FROM (SELECT * FROM pg_statistic
+          UNION ALL
+          SELECT * FROM pg_global_temp_statistic) s
+         JOIN pg_class c ON (c.oid = s.starelid)
          JOIN pg_attribute a ON (c.oid = attrelid AND attnum = s.staattnum)
          LEFT JOIN pg_namespace n ON (n.oid = c.relnamespace)
     WHERE NOT attisdropped
@@ -369,6 +372,7 @@ CREATE VIEW pg_stats WITH (security_barrier) AS
     AND (c.relrowsecurity = false OR NOT row_security_active(c.oid));
 
 REVOKE ALL ON pg_statistic FROM public;
+REVOKE ALL ON pg_global_temp_statistic FROM public;
 
 CREATE VIEW pg_stats_ext WITH (security_barrier) AS
     SELECT cn.nspname AS schemaname,
@@ -393,7 +397,10 @@ CREATE VIEW pg_stats_ext WITH (security_barrier) AS
            m.most_common_freqs,
            m.most_common_base_freqs
     FROM pg_statistic_ext s JOIN pg_class c ON (c.oid = s.stxrelid)
-         JOIN pg_statistic_ext_data sd ON (s.oid = sd.stxoid)
+         JOIN (SELECT * FROM pg_statistic_ext_data
+               UNION ALL
+               SELECT * FROM pg_global_temp_statistic_ext_data) sd
+           ON (s.oid = sd.stxoid)
          LEFT JOIN pg_namespace cn ON (cn.oid = c.relnamespace)
          LEFT JOIN pg_namespace sn ON (sn.oid = s.stxnamespace)
          LEFT JOIN LATERAL
@@ -490,7 +497,10 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
                WHEN (stat.a).stakind5 = 7 THEN (stat.a).stavalues5
                END) AS range_bounds_histogram
     FROM pg_statistic_ext s JOIN pg_class c ON (c.oid = s.stxrelid)
-         LEFT JOIN pg_statistic_ext_data sd ON (s.oid = sd.stxoid)
+         LEFT JOIN (SELECT * FROM pg_statistic_ext_data
+                    UNION ALL
+                    SELECT * FROM pg_global_temp_statistic_ext_data) sd
+           ON (s.oid = sd.stxoid)
          LEFT JOIN pg_namespace cn ON (cn.oid = c.relnamespace)
          LEFT JOIN pg_namespace sn ON (sn.oid = s.stxnamespace)
          JOIN LATERAL (
@@ -501,7 +511,9 @@ CREATE VIEW pg_stats_ext_exprs WITH (security_barrier) AS
     AND (c.relrowsecurity = false OR NOT row_security_active(c.oid));
 
 -- unprivileged users may read pg_statistic_ext but not pg_statistic_ext_data
+-- or pg_global_temp_statistic_ext_data
 REVOKE ALL ON pg_statistic_ext_data FROM public;
+REVOKE ALL ON pg_global_temp_statistic_ext_data FROM public;
 
 CREATE VIEW pg_publication_tables AS
     SELECT
