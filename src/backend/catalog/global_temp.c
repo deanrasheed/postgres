@@ -86,6 +86,7 @@
 #include "catalog/partition.h"
 #include "catalog/pg_inherits.h"
 #include "catalog/storage.h"
+#include "commands/sequence.h"
 #include "commands/tablecmds.h"
 #include "funcapi.h"
 #include "lib/dshash.h"
@@ -1212,6 +1213,9 @@ gtr_any_leaf_index_invalid(Oid indexId)
  *	temporary relation, and arrange for all storage created to be deleted on
  *	backend exit.
  *
+ *	The creation or deletion of storage is transactional, and is undone if the
+ *	(sub)transaction rolls back.
+ *
  *	This is called for global temporary relations whenever storage is created
  *	using RelationCreateStorage() or deleted using RelationDropStorage().
  */
@@ -1395,6 +1399,7 @@ void
 InitGlobalTempRelation(Relation relation)
 {
 	GtrStorageEntry *storage_entry;
+	bool		transactional;
 	bool		new_entry;
 	bool		new_heap_storage = false;
 	bool		new_index_storage = false;
@@ -1420,8 +1425,20 @@ InitGlobalTempRelation(Relation relation)
 	if (IsInParallelMode() || IsParallelWorker())
 		return;
 
-	/* Is this the first time that we've seen the relation? */
+	/*
+	 * Normally, initializing a relation in this session is transactional, and
+	 * is undone if the (sub)transaction rolls back.  However, a sequence
+	 * created by another session that is being initialized for the first time
+	 * in this session is initialized non-transactionally, so that, as with a
+	 * permanent sequence, values obtained from it are not reissued after
+	 * rollback.  If we already know about the sequence (e.g., DISCARD or
+	 * rollback of TRUNCATE ... RESTART IDENTITY in this transaction removed
+	 * its storage), its reinitialization is transactional, so that it is
+	 * undone if the operation that removed its storage is.
+	 */
 	new_entry = (FIND_GTR_ENTRY(relation->rd_id) == NULL);
+	transactional = !(relation->rd_rel->relkind == RELKIND_SEQUENCE &&
+					  new_entry);
 
 	/* Delete any storage left behind by a relation that no longer exists */
 	gtr_forget_stale_storage(relation);
@@ -1539,6 +1556,10 @@ InitGlobalTempRelation(Relation relation)
 				new_index_invalid = true;
 			}
 		}
+
+		/* If it's a sequence, fill it with its initial state */
+		if (relation->rd_rel->relkind == RELKIND_SEQUENCE)
+			InitGlobalTempSequence(relation);
 	}
 
 	/*
@@ -1573,7 +1594,7 @@ InitGlobalTempRelation(Relation relation)
 	}
 
 	/* Track our use of the relation, if we haven't already done so */
-	RegisterGlobalTempRelation(relation);
+	RegisterGlobalTempRelation(relation, transactional);
 
 	/*
 	 * If we marked an index as invalid, any partitioned index ancestors are
@@ -1596,6 +1617,20 @@ InitGlobalTempRelation(Relation relation)
 		gtr_tie_index_to_heap_storage(relation, new_entry);
 	else if (new_heap_storage && relation->rd_rel->relhasindex)
 		gtr_tie_indexes_to_heap_storage(relation);
+
+	/*
+	 * Similarly, if we're initializing a sequence non-transactionally, its
+	 * storage must survive rollback too, now that it has been filled in.  If
+	 * we failed before getting here, the storage is deleted on rollback, and
+	 * we start again from scratch the next time that the sequence is opened.
+	 */
+	if (!transactional)
+	{
+		RelationPreserveStorage(relation->rd_locator, false);
+		storage_entry = FIND_STORAGE_ENTRY(relation->rd_locator);
+		Assert(storage_entry != NULL);
+		storage_entry->created_subid = InvalidSubTransactionId;
+	}
 
 	/*
 	 * All done.  If we failed before getting here, we'll try again the next
@@ -1630,13 +1665,18 @@ GlobalTempIndexValidityChanged(Oid indexId)
  *	already done so.  The relation will be recorded as having data, if it has
  *	non-empty physical storage.
  *
+ *	If transactional is true (the normal case), a new entry is recorded as
+ *	created in the current subtransaction, and is removed if it rolls back.
+ *	Otherwise, it is recorded as if it was created in an earlier transaction,
+ *	and survives rollback (see InitGlobalTempRelation()).
+ *
  *	NB: this processing must be idempotent, because it is called both when a
  *	global temporary relation is created in this session, and when one that
  *	was created by some other backend is opened for the first time, as well as
  *	after a relcache invalidation.
  */
 void
-RegisterGlobalTempRelation(Relation relation)
+RegisterGlobalTempRelation(Relation relation, bool transactional)
 {
 	Oid			relid = relation->rd_id;
 	GtrEntry   *gtr_entry;
@@ -1682,15 +1722,19 @@ RegisterGlobalTempRelation(Relation relation)
 		gtr_entry->history.info.indisready = (relation->rd_index == NULL ||
 											  relation->rd_index->indisready);
 
-		/* Record the entry as created in the current subtransaction */
-		gtr_entry->created_subid = GetCurrentSubTransactionId();
+		/*
+		 * Record the entry as created in the current subtransaction, if this
+		 * is transactional, and flag it for eoxact cleanup.
+		 */
+		gtr_entry->created_subid = transactional ?
+			GetCurrentSubTransactionId() : InvalidSubTransactionId;
 		gtr_entry->dropped_subid = InvalidSubTransactionId;
 
 		gtr_entry->history.subid = gtr_entry->created_subid;
 		gtr_entry->history.prev = NULL;
 
-		/* Flag the entry for eoxact cleanup */
-		EOXactListAdd(relid);
+		if (transactional)
+			EOXactListAdd(relid);
 
 		/*
 		 * If this backend's gtt_frozenxid and gtt_minmxid haven't been set

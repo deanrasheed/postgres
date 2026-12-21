@@ -129,12 +129,6 @@ DefineSequence(ParseState *pstate, CreateSeqStmt *seq)
 	bool		pgs_nulls[Natts_pg_sequence];
 	int			i;
 
-	/* Global temporary sequences are not supported yet */
-	if (seq->sequence->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("global temporary sequences are not supported"));
-
 	/*
 	 * If if_not_exists was given and a relation with the same name already
 	 * exists, bail out. (Note: we needn't check this when not if_not_exists,
@@ -253,9 +247,10 @@ DefineSequence(ParseState *pstate, CreateSeqStmt *seq)
  * We do that by creating a whole new relfilenumber for the sequence; so this
  * works much like the rewriting forms of ALTER TABLE.
  *
- * Caller is assumed to have acquired AccessExclusiveLock on the sequence,
- * which must not be released until end of transaction.  Caller is also
- * responsible for permissions checking.
+ * Caller is assumed to have acquired AccessExclusiveLock on the sequence
+ * (or RowExclusiveLock on a global temporary sequence, since that only
+ * resets it in this session), which must not be released until end of
+ * transaction.  Caller is also responsible for permissions checking.
  */
 void
 ResetSequence(Oid seq_relid)
@@ -325,6 +320,68 @@ ResetSequence(Oid seq_relid)
 	elm->cached = elm->last;
 
 	sequence_close(seq_rel, NoLock);
+}
+
+/*
+ * InitGlobalTempSequence - initialize a global temporary sequence
+ *
+ * This is called when a global temporary sequence is initialized in this
+ * session (see InitGlobalTempRelation()), which happens the first time it is
+ * used in a session other than the one that created it, and after its
+ * session-local storage has been discarded (e.g., by DISCARD GLOBAL TEMP).
+ * On entry, the sequence's physical storage should have been created, but
+ * be empty.  It is filled with the sequence's initial state, as for a new
+ * sequence.
+ */
+void
+InitGlobalTempSequence(Relation seq_rel)
+{
+	Oid			seq_relid = RelationGetRelid(seq_rel);
+	SeqTable	elm;
+	bool		found;
+	HeapTuple	pgstuple;
+	Form_pg_sequence pgsform;
+	Datum		value[SEQ_COL_LASTCOL];
+	bool		null[SEQ_COL_LASTCOL];
+	HeapTuple	tuple;
+
+	Assert(RelationIsGlobalTemp(seq_rel));
+
+	/*
+	 * Discard any cached-but-unissued values, since they came from the old
+	 * storage.  As with ResetSequence(), we do not touch the currval() state.
+	 */
+	if (seqhashtab == NULL)
+		create_seq_hashtable();
+
+	elm = (SeqTable) hash_search(seqhashtab, &seq_relid, HASH_ENTER, &found);
+	if (!found)
+	{
+		elm->lxid = InvalidLocalTransactionId;
+		elm->last_valid = false;
+		elm->last = 0;
+	}
+	elm->filenumber = seq_rel->rd_rel->relfilenode;
+	elm->cached = elm->last;
+
+	/* Build the initial sequence tuple, as DefineSequence() does */
+	pgstuple = SearchSysCache1(SEQRELID, ObjectIdGetDatum(seq_relid));
+	if (!HeapTupleIsValid(pgstuple))
+		elog(ERROR, "cache lookup failed for sequence %u", seq_relid);
+	pgsform = (Form_pg_sequence) GETSTRUCT(pgstuple);
+	value[SEQ_COL_LASTVAL - 1] = Int64GetDatumFast(pgsform->seqstart);
+	ReleaseSysCache(pgstuple);
+
+	value[SEQ_COL_LOG - 1] = Int64GetDatum((int64) 0);
+	value[SEQ_COL_CALLED - 1] = BoolGetDatum(false);
+	memset(null, 0, sizeof(null));
+
+	tuple = heap_form_tuple(RelationGetDescr(seq_rel), value, null);
+
+	/* Fill the sequence's storage */
+	fill_seq_with_data(seq_rel, tuple);
+
+	heap_freetuple(tuple);
 }
 
 /*
@@ -673,9 +730,15 @@ nextval_internal(Oid relid, bool check_permissions)
 				 errmsg("permission denied for sequence %s",
 						RelationGetRelationName(seqrel))));
 
-	/* read-only transactions may only modify temp sequences */
-	if (!seqrel->rd_islocaltemp)
+	/*
+	 * Read-only transactions may only modify session-local sequences.  A
+	 * global temporary sequence is session-local, but like other global
+	 * temporary relations, it can only be read during recovery.
+	 */
+	if (!RelationDataIsSessionLocal(seqrel))
 		PreventCommandIfReadOnly("nextval()");
+	else if (RelationIsGlobalTemp(seqrel))
+		PreventCommandDuringRecovery("nextval()");
 
 	/*
 	 * Forbid this during parallel operation because, to make it work, the
@@ -990,9 +1053,15 @@ SetSequence(Oid relid, int64 next, bool iscalled)
 	minv = pgsform->seqmin;
 	ReleaseSysCache(pgstuple);
 
-	/* read-only transactions may only modify temp sequences */
-	if (!seqrel->rd_islocaltemp)
+	/*
+	 * Read-only transactions may only modify session-local sequences.  A
+	 * global temporary sequence is session-local, but like other global
+	 * temporary relations, it can only be read during recovery.
+	 */
+	if (!RelationDataIsSessionLocal(seqrel))
 		PreventCommandIfReadOnly("setval()");
+	else if (RelationIsGlobalTemp(seqrel))
+		PreventCommandDuringRecovery("setval()");
 
 	/*
 	 * Forbid this during parallel operation because, to make it work, the

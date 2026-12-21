@@ -26,6 +26,7 @@ CREATE INDEX gtt_am_gist ON gtt_am USING gist (b);
 CREATE INDEX gtt_am_spgist ON gtt_am USING spgist (b);
 CREATE INDEX gtt_am_gin ON gtt_am USING gin (c);
 CREATE INDEX gtt_am_brin ON gtt_am USING brin (a);
+CREATE GLOBAL TEMP SEQUENCE gts;
 CREATE TABLE perm AS SELECT 1 AS a;
 ));
 
@@ -68,6 +69,10 @@ is(scalar @files, 6, 'got paths of table and all indexes');
 ok(!-e $standby->data_dir . "/$_", "$_ not created on standby")
   foreach @files;
 
+is( $standby->safe_psql('postgres', 'SELECT last_value, is_called FROM gts;'),
+	'1|f',
+	'global temporary sequence has its initial state on standby');
+
 # Transactions can commit, after using an ON COMMIT DELETE ROWS table
 is( $standby->safe_psql(
 		'postgres', q(
@@ -96,6 +101,7 @@ foreach my $sql (
 	'SELECT * FROM gtt FOR UPDATE',
 	'COPY gtt FROM STDIN',
 	'TRUNCATE gtt',
+	q(SELECT nextval('gts')),
 	'DROP TABLE gtt')
 {
 	my ($ret, $stdout, $stderr) = $standby->psql('postgres', $sql);
@@ -131,6 +137,8 @@ is( $session->query_safe(
 	),
 	"1\n0",
 	'ON COMMIT DELETE ROWS works after promotion');
+is($session->query_safe(q(SELECT nextval('gts');)),
+	'1', 'sequence usable after promotion');
 is($session->query_safe('DISCARD GLOBAL TEMP; SELECT count(*) FROM gtt;'),
 	'0', 'DISCARD works after promotion');
 $session->quit;

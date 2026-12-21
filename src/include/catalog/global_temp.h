@@ -68,7 +68,7 @@ extern void TransferGlobalTempRelationStorage(RelFileLocator rlocator,
 											  Oid newRelid);
 extern void InitGlobalTempRelation(Relation relation);
 extern void GlobalTempIndexValidityChanged(Oid indexId);
-extern void RegisterGlobalTempRelation(Relation relation);
+extern void RegisterGlobalTempRelation(Relation relation, bool transactional);
 extern void ForgetGlobalTempRelation(Oid relid);
 extern void GlobalTempRelationAssumeNewRelfilelocator(Oid relid);
 extern void InvalidateGlobalTempRelation(Oid relid);
