@@ -430,3 +430,326 @@ rel|has_data
 (0 rows)
 
 step dropts1: DROP TABLESPACE regress_gtt_tblspc;
+
+starting permutation: ins1 ins2 alter1 setam1 def1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step alter1: 
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+
+ERROR:  cannot rewrite global temporary table "gtt" because it is being used in another session
+step setam1: ALTER TABLE gtt SET ACCESS METHOD gtt_heap2;
+ERROR:  cannot rewrite global temporary table "gtt" because it is being used in another session
+step def1: 
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+
+attname|format_type|amname
+-------+-----------+------
+key    |integer    |heap  
+val    |text       |heap  
+(2 rows)
+
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+
+starting permutation: ins1 ins2 del2 alter1 setam1 def1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step del2: DELETE FROM gtt;
+step alter1: 
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+
+ERROR:  cannot rewrite global temporary table "gtt" because it is being used in another session
+step setam1: ALTER TABLE gtt SET ACCESS METHOD gtt_heap2;
+ERROR:  cannot rewrite global temporary table "gtt" because it is being used in another session
+step def1: 
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+
+attname|format_type|amname
+-------+-----------+------
+key    |integer    |heap  
+val    |text       |heap  
+(2 rows)
+
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val
+---+---
+(0 rows)
+
+
+starting permutation: ins1 b2 ins2 alter1 c2 def1 sel1 sel2
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step b2: BEGIN;
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step alter1: 
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+ <waiting ...>
+step c2: COMMIT;
+step alter1: <... completed>
+ERROR:  cannot rewrite global temporary table "gtt" because it is being used in another session
+step def1: 
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+
+attname|format_type|amname
+-------+-----------+------
+key    |integer    |heap  
+val    |text       |heap  
+(2 rows)
+
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s1 row 1
+  2|s1 row 2
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+
+starting permutation: ins1 ins2 del2 vac2 alter1 setam1 def1 sel1 ins2b sel2x
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step del2: DELETE FROM gtt;
+step vac2: VACUUM gtt;
+step alter1: 
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+
+step setam1: ALTER TABLE gtt SET ACCESS METHOD gtt_heap2;
+step def1: 
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+
+attname|format_type|amname   
+-------+-----------+---------
+key    |bigint     |gtt_heap2
+val    |text       |gtt_heap2
+extra  |integer    |gtt_heap2
+(3 rows)
+
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     |extra
+---+--------+-----
+  1|s1 row 1|   42
+  2|s1 row 2|   42
+(2 rows)
+
+step ins2b: INSERT INTO gtt VALUES (3, 's2 row 3');
+step sel2x: SELECT key, pg_typeof(key), val, extra FROM gtt ORDER BY key;
+key|pg_typeof|val     |extra
+---+---------+--------+-----
+  3|bigint   |s2 row 3|   42
+(1 row)
+
+
+starting permutation: ins1 ins2 disc2 alter1 setam1 def1 sel1 ins2b sel2x
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step disc2: DISCARD GLOBAL TEMP;
+step alter1: 
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+
+step setam1: ALTER TABLE gtt SET ACCESS METHOD gtt_heap2;
+step def1: 
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+
+attname|format_type|amname   
+-------+-----------+---------
+key    |bigint     |gtt_heap2
+val    |text       |gtt_heap2
+extra  |integer    |gtt_heap2
+(3 rows)
+
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     |extra
+---+--------+-----
+  1|s1 row 1|   42
+  2|s1 row 2|   42
+(2 rows)
+
+step ins2b: INSERT INTO gtt VALUES (3, 's2 row 3');
+step sel2x: SELECT key, pg_typeof(key), val, extra FROM gtt ORDER BY key;
+key|pg_typeof|val     |extra
+---+---------+--------+-----
+  3|bigint   |s2 row 3|   42
+(1 row)
+
+
+starting permutation: ins1 b2 sel2 alter1 c2 def1 sel1 ins2b sel2x
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step b2: BEGIN;
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val
+---+---
+(0 rows)
+
+step alter1: 
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    ADD COLUMN extra int DEFAULT (random() * 0)::int + 42;
+ <waiting ...>
+step c2: COMMIT;
+step alter1: <... completed>
+step def1: 
+  SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
+    FROM pg_attribute a, pg_class c, pg_am am
+   WHERE a.attrelid = 'gtt'::regclass AND a.attnum > 0 AND
+         NOT a.attisdropped AND c.oid = a.attrelid AND am.oid = c.relam
+   ORDER BY a.attnum;
+
+attname|format_type|amname
+-------+-----------+------
+key    |bigint     |heap  
+val    |text       |heap  
+extra  |integer    |heap  
+(3 rows)
+
+step sel1: SELECT * FROM gtt ORDER BY key;
+key|val     |extra
+---+--------+-----
+  1|s1 row 1|   42
+  2|s1 row 2|   42
+(2 rows)
+
+step ins2b: INSERT INTO gtt VALUES (3, 's2 row 3');
+step sel2x: SELECT key, pg_typeof(key), val, extra FROM gtt ORDER BY key;
+key|pg_typeof|val     |extra
+---+---------+--------+-----
+  3|bigint   |s2 row 3|   42
+(1 row)
+
+
+starting permutation: mkts1 ins1 altts1 where1 ins2 where2 sel2 tsdef1 where1 disc2 dropts1
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
+step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
+step altts1: 
+  ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
+    SET TABLESPACE regress_gtt_tblspc;
+
+step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace |local_tablespace  
+--------+------------------+------------------
+gtt     |regress_gtt_tblspc|regress_gtt_tblspc
+gtt_pkey|pg_default        |pg_default        
+(2 rows)
+
+step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
+step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace |local_tablespace  
+--------+------------------+------------------
+gtt     |regress_gtt_tblspc|regress_gtt_tblspc
+gtt_pkey|pg_default        |pg_default        
+(2 rows)
+
+step sel2: SELECT * FROM gtt ORDER BY key;
+key|val     
+---+--------
+  1|s2 row 1
+  2|s2 row 2
+(2 rows)
+
+step tsdef1: 
+  ALTER TABLE gtt SET TABLESPACE pg_default;
+  ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
+
+step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
+relname |global_tablespace|local_tablespace
+--------+-----------------+----------------
+gtt     |pg_default       |pg_default      
+gtt_pkey|pg_default       |pg_default      
+(2 rows)
+
+step disc2: DISCARD GLOBAL TEMP;
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
+
+starting permutation: mkts1 nmk1 disc1 nins2 nts1 nrew2 cat1 b2 nsel2 c2 ndrop1 used2 dropts1
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
+step nmk1: 
+  CREATE GLOBAL TEMP TABLE gttn (a int, b varchar(10));
+  CREATE INDEX gttn_b_idx ON gttn (b);
+
+step disc1: DISCARD GLOBAL TEMP;
+step nins2: INSERT INTO gttn VALUES (1, 'x'), (2, 'y');
+step nts1: 
+  ALTER TABLE gttn SET TABLESPACE regress_gtt_tblspc;
+  ALTER INDEX gttn_b_idx SET TABLESPACE regress_gtt_tblspc;
+
+step nrew2: ALTER TABLE gttn ALTER COLUMN a TYPE bigint;
+step cat1: 
+  SELECT regexp_replace(c.relname, '\d+', 'NNN') AS relname, t.spcname
+    FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+   WHERE c.relname ~ '^gtt[np]' OR
+         c.oid IN (SELECT reltoastrelid FROM pg_class WHERE relname ~ '^gtt[np]')
+   ORDER BY 1;
+
+relname   |spcname           
+----------+------------------
+gttn      |regress_gtt_tblspc
+gttn_b_idx|regress_gtt_tblspc
+(2 rows)
+
+step b2: BEGIN;
+step nsel2: 
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_bitmapscan = off;
+  SELECT a, b FROM gttn WHERE b = 'x';
+
+a|b
+-+-
+1|x
+(1 row)
+
+step c2: COMMIT;
+step ndrop1: DROP TABLE gttn;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
