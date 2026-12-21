@@ -367,8 +367,8 @@ attribute_statistics_update_internal(Oid reloid,
 
 	if (rel_is_global_temp(reloid))
 	{
-		/* See SetGlobalTempRelationHasStatistics() */
-		SetGlobalTempRelationHasStatistics(reloid);
+		/* Record the attribute version (and delete any stale stats) */
+		SetGlobalTempRelationStatsVersion(reloid);
 		starel = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
 		cacheId = GLOBALTEMPSTATRELATTINH;
 	}

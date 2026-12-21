@@ -1,3 +1,4 @@
+unused step name: disc1
 Parsed test spec with 2 sessions
 
 starting permutation: ins1 an1 stats2 ins2 an2 stats1 stats2 est1 est2
@@ -28,13 +29,13 @@ c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
 gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
 (4 rows)
 
-step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = 1');
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
 row_estimate
 ------------
           25
 (1 row)
 
-step est2: SELECT row_estimate('SELECT * FROM gtt WHERE a = 1');
+step est2: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
 row_estimate
 ------------
           10
@@ -91,7 +92,7 @@ c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
 gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
 (4 rows)
 
-step est2: SELECT row_estimate('SELECT * FROM gtt WHERE a = 1');
+step est2: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
 row_estimate
 ------------
           10
@@ -226,31 +227,164 @@ c   |         4|{0,1,2,3}
 (3 rows)
 
 
-starting permutation: ins1 an1 trunc1 type2 disc1 type2
+starting permutation: ins1 an1 trunc1 est1 type2 est1 stats1 rows1 ins1 an1 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+         535
+(1 row)
+
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           4
+(1 row)
+
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+
+starting permutation: ins1 an1 trunc1 type2 b1 rows1 r1 rows1
 step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
 step an1: ANALYZE gtt;
 step trunc1: TRUNCATE gtt;
 step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
-ERROR:  cannot rewrite global temporary table "gtt" because it is being used in another session
-step disc1: DISCARD GLOBAL TEMP;
-step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step b1: BEGIN;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
 
-starting permutation: parted1 partedtype2 disc1 partedtype2
+step r1: ROLLBACK;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+
+starting permutation: ins1 an1 trunc1 b1 rows1 type2 stats1 rows1 r1 rows1 est1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step b1: BEGIN;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    3|       1
+(1 row)
+
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+step r1: ROLLBACK;
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+           4
+(1 row)
+
+
+starting permutation: ins1 an1 trunc1 est1 b2 type2 est1 c2 rows1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step trunc1: TRUNCATE gtt;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
+row_estimate
+------------
+         535
+(1 row)
+
+step b2: BEGIN;
+step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
+step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1'''); <waiting ...>
+step c2: COMMIT;
+step est1: <... completed>
+row_estimate
+------------
+           4
+(1 row)
+
+step rows1: SELECT * FROM gtt_stats_rows;
+stats|ext_data
+-----+--------
+    0|       1
+(1 row)
+
+
+starting permutation: parted1 partedstats1 partedtype2 partedstats1
 step parted1: 
   INSERT INTO gtt_parted SELECT x % 2 + 1, x FROM generate_series(1, 100) x;
   ANALYZE gtt_parted;
   TRUNCATE gtt_parted;
 
-step partedtype2: ALTER TABLE gtt_parted ALTER COLUMN b TYPE text;
-ERROR:  cannot rewrite global temporary table "gtt_parted" because it is being used in another session
-step disc1: DISCARD GLOBAL TEMP;
-step partedtype2: ALTER TABLE gtt_parted ALTER COLUMN b TYPE text;
+step partedstats1: 
+  SELECT tablename, attname, inherited FROM pg_stats
+   WHERE tablename LIKE 'gtt_p%' ORDER BY 1, 2, 3;
 
-starting permutation: ins1 an1 trunc1 typemod2 addcol2 stats1
+tablename |attname|inherited
+----------+-------+---------
+gtt_p1    |a      |f        
+gtt_p1    |b      |f        
+gtt_p2    |a      |f        
+gtt_p2    |b      |f        
+gtt_parted|a      |t        
+gtt_parted|b      |t        
+(6 rows)
+
+step partedtype2: ALTER TABLE gtt_parted ALTER COLUMN b TYPE text;
+step partedstats1: 
+  SELECT tablename, attname, inherited FROM pg_stats
+   WHERE tablename LIKE 'gtt_p%' ORDER BY 1, 2, 3;
+
+tablename|attname|inherited
+---------+-------+---------
+(0 rows)
+
+
+starting permutation: ins1 an1 trunc1 addcol2 stats1 typemod2 stats1
 step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
 step an1: ANALYZE gtt;
 step trunc1: TRUNCATE gtt;
-step typemod2: ALTER TABLE gtt ALTER COLUMN c TYPE varchar(20);
 step addcol2: ALTER TABLE gtt ADD COLUMN d float8 DEFAULT random();
 step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
 name     |n_distinct                              |most_common_vals
@@ -260,4 +394,11 @@ b        |4                                       |{0,1,2,3}
 c        |4                                       |{0,1,2,3}       
 gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
 (4 rows)
+
+step typemod2: ALTER TABLE gtt ALTER COLUMN c TYPE varchar(20);
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(1 row)
 

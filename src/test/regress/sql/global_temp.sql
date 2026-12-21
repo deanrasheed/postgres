@@ -2187,6 +2187,13 @@ SELECT * FROM gtt_stats_count('gtt1');
 -- dropping the table remove this session's statistics
 ANALYZE gtt1;
 SELECT * FROM gtt_stats_count('gtt1');
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN b TYPE text;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ROLLBACK;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
 ALTER TABLE gtt1 ALTER COLUMN b TYPE text;
 SELECT attname FROM pg_stats
  WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;

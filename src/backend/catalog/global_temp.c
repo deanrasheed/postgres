@@ -137,14 +137,19 @@ typedef struct GtrEntry
 	bool		has_data;		/* counted as having data in the shared usage
 								 * table? */
 	bool		clear_pending;	/* has_data to be cleared at end of xact? */
-	bool		has_stats;		/* counted as having column statistics in the
-								 * shared usage table? */
+	char		stats_state;	/* validity of column statistics (see
+								 * GlobalTempRelationStatsAreValid()) */
 	GtrInfoHistory history;		/* history of rel's session-local info */
 	SubTransactionId created_subid; /* entry was created in current xact */
 	SubTransactionId dropped_subid; /* dropped with another subid set */
 } GtrEntry;
 
 static HTAB *gtr_entries;
+
+/* Values of GtrEntry.stats_state */
+#define GTR_STATS_VALID		'v' /* column statistics (if any) are valid */
+#define GTR_STATS_STALE		's' /* column statistics are stale */
+#define GTR_STATS_UNKNOWN	'u' /* needs rechecking */
 
 #define FIND_GTR_ENTRY(relid) \
 	(gtr_entries == NULL ? NULL : \
@@ -257,10 +262,8 @@ static SubTransactionId discard_subid = InvalidSubTransactionId;
  *
  *	Shared hash table recording all global temporary relation usage across all
  *	databases and backends.  For each relation, "usage_count" records the
- *	number of backends (including us) with data in the relation, and
- *	"stats_count" records the number of backends with column statistics for
- *	it (see SetGlobalTempRelationHasStatistics()).  Entries are removed when
- *	both counts hit zero.
+ *	number of backends (including us) using the relation.  Entries are
+ *	removed when the usage count hits zero.
  */
 typedef struct GtrSharedUsageKey
 {
@@ -271,9 +274,7 @@ typedef struct GtrSharedUsageKey
 typedef struct GtrSharedUsageEntry
 {
 	GtrSharedUsageKey key;		/* lookup key: (dbid, relid) of relation */
-	int			usage_count;	/* number of backends with data in relation */
-	int			stats_count;	/* number of backends with column statistics
-								 * for relation */
+	int			usage_count;	/* number of backends accessing relation */
 } GtrSharedUsageEntry;
 
 static const dshash_parameters gtr_shared_usage_params = {
@@ -543,10 +544,7 @@ gtr_set_has_data(GtrEntry *gtr_entry)
 		if (found)
 			usage_entry->usage_count++;
 		else
-		{
 			usage_entry->usage_count = 1;
-			usage_entry->stats_count = 0;
-		}
 
 		dshash_release_lock(gtr_shared_usage, usage_entry);
 
@@ -593,106 +591,19 @@ gtr_clear_has_data(GtrEntry *gtr_entry)
 			elog(WARNING,
 				 "shared usage entry for global temporary relation %u not found",
 				 gtr_entry->relid);
-		else if (usage_entry->usage_count > 1 || usage_entry->stats_count > 0)
+		else if (usage_entry->usage_count > 1)
 		{
-			/* Other backends still have data or statistics for the relation */
+			/* Other backends still have data in the relation */
 			usage_entry->usage_count--;
 			dshash_release_lock(gtr_shared_usage, usage_entry);
 		}
 		else
 		{
-			/* No more backends with data or statistics for the relation */
+			/* No more backends with data in the relation */
 			dshash_delete_entry(gtr_shared_usage, usage_entry);
 		}
 
 		gtr_entry->has_data = false;
-	}
-}
-
-/*
- * gtr_set_has_stats
- *
- *	Record that this backend has column statistics for a global temporary
- *	relation, adding our contribution to its stats_count in the shared usage
- *	hash table, if we haven't already done so.  Like gtr_set_has_data(), this
- *	may need to allocate shared memory, so it must not be called during
- *	transaction abort.
- */
-static void
-gtr_set_has_stats(GtrEntry *gtr_entry)
-{
-	if (!gtr_entry->has_stats)
-	{
-		GtrSharedUsageKey usage_key;
-		GtrSharedUsageEntry *usage_entry;
-		bool		found;
-
-		/* Caller is assumed to have initialized the shared usage hash table */
-		Assert(gtr_shared_usage != NULL);
-
-		/* Add/update shared usage entry */
-		usage_key.dbid = MyDatabaseId;
-		usage_key.relid = gtr_entry->relid;
-		usage_entry = dshash_find_or_insert(gtr_shared_usage, &usage_key,
-											&found);
-
-		if (found)
-			usage_entry->stats_count++;
-		else
-		{
-			usage_entry->usage_count = 0;
-			usage_entry->stats_count = 1;
-		}
-
-		dshash_release_lock(gtr_shared_usage, usage_entry);
-
-		/* Shared usage update succeeded; update the entry to match */
-		gtr_entry->has_stats = true;
-	}
-}
-
-/*
- * gtr_clear_has_stats
- *
- *	Record that this backend no longer has column statistics for a global
- *	temporary relation, removing our contribution to its stats_count in the
- *	shared usage hash table, if we haven't already done so.  Like
- *	gtr_clear_has_data(), this is safe to call during transaction abort and
- *	in the backend exit callback.
- */
-static void
-gtr_clear_has_stats(GtrEntry *gtr_entry)
-{
-	if (gtr_entry->has_stats)
-	{
-		GtrSharedUsageKey usage_key;
-		GtrSharedUsageEntry *usage_entry;
-
-		/* If we have statistics, the shared usage table must be initialized */
-		Assert(gtr_shared_usage != NULL);
-
-		/* Update/delete shared usage entry */
-		usage_key.dbid = MyDatabaseId;
-		usage_key.relid = gtr_entry->relid;
-		usage_entry = dshash_find(gtr_shared_usage, &usage_key, true);
-
-		if (usage_entry == NULL)
-			elog(WARNING,
-				 "shared usage entry for global temporary relation %u not found",
-				 gtr_entry->relid);
-		else if (usage_entry->stats_count > 1 || usage_entry->usage_count > 0)
-		{
-			/* Other backends still have data or statistics for the relation */
-			usage_entry->stats_count--;
-			dshash_release_lock(gtr_shared_usage, usage_entry);
-		}
-		else
-		{
-			/* No more backends with data or statistics for the relation */
-			dshash_delete_entry(gtr_shared_usage, usage_entry);
-		}
-
-		gtr_entry->has_stats = false;
 	}
 }
 
@@ -712,10 +623,7 @@ gtr_remove_all_usage_on_exit(int code, Datum arg)
 
 		hash_seq_init(&status, gtr_entries);
 		while ((gtr_entry = hash_seq_search(&status)) != NULL)
-		{
 			gtr_clear_has_data(gtr_entry);
-			gtr_clear_has_stats(gtr_entry);
-		}
 	}
 }
 
@@ -1018,7 +926,6 @@ gtr_remove_entry(GtrEntry *gtr_entry)
 	Oid			relid = gtr_entry->relid;
 
 	gtr_clear_has_data(gtr_entry);
-	gtr_clear_has_stats(gtr_entry);
 	(void) hash_search(gtr_entries, &relid, HASH_REMOVE, NULL);
 }
 
@@ -1047,10 +954,29 @@ gtr_flush_catalog_caches(GtrEntry *gtr_entry)
  *	restored to an earlier version, upon (sub)transaction rollback.
  */
 static void
-gtr_info_restored(GtrEntry *gtr_entry, RelFileNumber old_relfilenode)
+gtr_info_restored(GtrEntry *gtr_entry, const GtrInfo *old_info)
 {
-	if (gtr_entry->history.info.relfilenode != old_relfilenode)
+	GtrInfo    *gtr_info = &gtr_entry->history.info;
+
+	if (gtr_info->relfilenode != old_info->relfilenode)
 		gtr_flush_catalog_caches(gtr_entry);
+
+	/*
+	 * If the recorded version of the relation's column statistics changed,
+	 * recheck their validity, and queue the relation to have any stale
+	 * statistics deleted again, since the rollback may have undone their
+	 * deletion (see ProcessInvalidatedGlobalTempRelations()).
+	 */
+	if (gtr_info->stats_natts != old_info->stats_natts ||
+		gtr_info->stats_attversion != old_info->stats_attversion)
+	{
+		MemoryContext oldcontext = MemoryContextSwitchTo(TopMemoryContext);
+
+		gtr_entry->stats_state = GTR_STATS_UNKNOWN;
+		gtrs_invalidated = list_append_unique_oid(gtrs_invalidated,
+												  gtr_entry->relid);
+		MemoryContextSwitchTo(oldcontext);
+	}
 }
 
 /*
@@ -1113,11 +1039,11 @@ AtEOXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit)
 		}
 		else
 		{
-			RelFileNumber old_relfilenode = gtr_entry->history.info.relfilenode;
+			GtrInfo		old_info = gtr_entry->history.info;
 
 			Assert(prev != NULL);
 			gtr_entry->history = *prev;
-			gtr_info_restored(gtr_entry, old_relfilenode);
+			gtr_info_restored(gtr_entry, &old_info);
 			restored = true;
 		}
 	}
@@ -1208,11 +1134,11 @@ AtEOSubXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit,
 		}
 		else
 		{
-			RelFileNumber old_relfilenode = gtr_entry->history.info.relfilenode;
+			GtrInfo		old_info = gtr_entry->history.info;
 
 			Assert(prev != NULL);
 			gtr_entry->history = *prev;
-			gtr_info_restored(gtr_entry, old_relfilenode);
+			gtr_info_restored(gtr_entry, &old_info);
 
 			/* Subrollback (of e.g., REINDEX) might change "has data" */
 			gtr_update_has_data(gtr_entry);
@@ -1431,7 +1357,10 @@ ReassignGlobalTempRelationStorage(RelFileLocator rlocator, Oid newRelid)
 static bool gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator);
 static bool gtr_heap_has_data(Oid heapId);
 static bool gtr_any_leaf_index_invalid(Oid indexId);
+static bool gtr_stats_are_valid(GtrEntry *gtr_entry, TupleDesc tupdesc);
+static bool gtr_delete_column_statistics(List *relids);
 static void gtr_remove_dropped_statistics(void);
+static void gtr_remove_stale_statistics(List *relids);
 
 /*
  * InitGlobalTempRelation
@@ -1454,6 +1383,7 @@ static void gtr_remove_dropped_statistics(void);
 void
 InitGlobalTempRelation(Relation relation)
 {
+	GtrEntry   *gtr_entry;
 	GtrStorageEntry *storage_entry;
 	bool		transactional;
 
@@ -1628,6 +1558,18 @@ InitGlobalTempRelation(Relation relation)
 
 	/* Track our use of the relation, if we haven't already done so */
 	RegisterGlobalTempRelation(relation, transactional);
+
+	/*
+	 * Recheck the validity of this session's column statistics for the
+	 * relation, since the relcache entry may have been rebuilt following a
+	 * change to the type of one of its columns in another session (see
+	 * GlobalTempRelationStatsAreValid()).
+	 */
+	gtr_entry = FIND_GTR_ENTRY(relation->rd_id);
+	if (gtr_entry != NULL)
+		gtr_entry->stats_state =
+			gtr_stats_are_valid(gtr_entry, relation->rd_att) ?
+			GTR_STATS_VALID : GTR_STATS_STALE;
 }
 
 /*
@@ -1769,7 +1711,7 @@ RegisterGlobalTempRelation(Relation relation, bool transactional)
 		gtr_entry->relkind = relation->rd_rel->relkind;
 		gtr_entry->has_data = false;
 		gtr_entry->clear_pending = false;
-		gtr_entry->has_stats = false;
+		gtr_entry->stats_state = GTR_STATS_VALID;
 		COPY_PG_CLASS_GTR_INFO(relation->rd_rel, gtr_info);
 
 		/*
@@ -1778,6 +1720,10 @@ RegisterGlobalTempRelation(Relation relation, bool transactional)
 		 */
 		gtr_info->relfrozenxid = InvalidTransactionId;
 		gtr_info->relminmxid = InvalidMultiXactId;
+
+		/* No column statistics yet */
+		gtr_info->stats_natts = 0;
+		gtr_info->stats_attversion = InvalidXLogRecPtr;
 
 		/*
 		 * When creating a new index locally, relation->rd_index will be NULL
@@ -1915,9 +1861,14 @@ InvalidateGlobalTempRelation(Oid relid)
 	 */
 	if (OidIsValid(relid))
 	{
+		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
+
 		/* Invalidate rel if it's a locally in-use global temp relation */
-		if (FIND_GTR_ENTRY(relid) != NULL)
+		if (gtr_entry != NULL)
+		{
+			gtr_entry->stats_state = GTR_STATS_UNKNOWN;
 			gtrs_invalidated = list_append_unique_oid(gtrs_invalidated, relid);
+		}
 	}
 	else
 	{
@@ -1928,6 +1879,7 @@ InvalidateGlobalTempRelation(Oid relid)
 		hash_seq_init(&status, gtr_entries);
 		while ((gtr_entry = hash_seq_search(&status)) != NULL)
 		{
+			gtr_entry->stats_state = GTR_STATS_UNKNOWN;
 			gtrs_invalidated = list_append_unique_oid(gtrs_invalidated,
 													  gtr_entry->relid);
 		}
@@ -1958,6 +1910,7 @@ ProcessInvalidatedGlobalTempRelations(void)
 	if (gtrs_invalidated)
 	{
 		MemoryContext oldcontext;
+		List	   *stale_relids = NIL;
 
 		oldcontext = MemoryContextSwitchTo(TopMemoryContext);
 
@@ -1976,9 +1929,21 @@ ProcessInvalidatedGlobalTempRelations(void)
 				gtr_entry->dropped_subid != InvalidSubTransactionId)
 				continue;
 
-			/* Ignore relations that still exist */
+			/*
+			 * If the relation still exists, check whether this session's
+			 * column statistics for it have become stale (e.g., because
+			 * another session changed the type of one of its columns).
+			 */
 			if (SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid)))
+			{
+				if (gtr_entry->history.info.stats_natts > 0 &&
+					!gtr_stats_are_valid(gtr_entry, NULL))
+				{
+					gtr_entry->stats_state = GTR_STATS_STALE;
+					stale_relids = lappend_oid(stale_relids, relid);
+				}
 				continue;
+			}
 
 			/* Relation dropped by another backend; add it to the list */
 			gtrs_dropped = lappend_oid(gtrs_dropped, relid);
@@ -1995,6 +1960,13 @@ ProcessInvalidatedGlobalTempRelations(void)
 		gtrs_invalidated = NIL;
 
 		MemoryContextSwitchTo(oldcontext);
+
+		/* Delete any stale column statistics found */
+		if (stale_relids != NIL)
+		{
+			gtr_remove_stale_statistics(stale_relids);
+			list_free(stale_relids);
+		}
 	}
 
 	/*
@@ -2066,6 +2038,111 @@ ProcessInvalidatedGlobalTempRelations(void)
 }
 
 /*
+ * gtr_stats_are_valid
+ *
+ *	Test whether this session's column statistics for a global temporary
+ *	relation (if any) are still valid.
+ *
+ *	When a session stores column statistics for a global temporary relation,
+ *	it records the relation's number of attributes, and the attribute version
+ *	of the last of those attributes (see SetGlobalTempRelationStatsVersion()).
+ *	Altering the type of a column increases the version of that attribute and
+ *	all following attributes (see README.attver.md), so if the version of
+ *	that attribute changes, the type of one or more of the columns that the
+ *	statistics might describe has changed.  The statistics might then be of
+ *	the wrong type, so none of them may be used.  Adding columns does not
+ *	change the versions of existing attributes, so it doesn't invalidate the
+ *	statistics.
+ *
+ *	The current attribute version is taken from tupdesc, if provided,
+ *	otherwise it is looked up in the syscache.
+ */
+static bool
+gtr_stats_are_valid(GtrEntry *gtr_entry, TupleDesc tupdesc)
+{
+	GtrInfo    *gtr_info = &gtr_entry->history.info;
+	AttrNumber	natts = gtr_info->stats_natts;
+	XLogRecPtr	attversion;
+
+	/* No statistics stored */
+	if (natts == 0)
+		return true;
+
+	if (tupdesc != NULL)
+	{
+		if (tupdesc->natts < natts)
+			return false;
+		attversion = TupleDescAttr(tupdesc, natts - 1)->attversion;
+	}
+	else
+	{
+		HeapTuple	tuple;
+
+		tuple = SearchSysCache2(ATTNUM,
+								ObjectIdGetDatum(gtr_entry->relid),
+								Int16GetDatum(natts));
+		if (!HeapTupleIsValid(tuple))
+			return false;
+		attversion = ((Form_pg_attribute) GETSTRUCT(tuple))->attversion;
+		ReleaseSysCache(tuple);
+	}
+
+	return attversion == gtr_info->stats_attversion;
+}
+
+/*
+ * gtr_delete_column_statistics
+ *
+ *	Delete all of this session's column statistics for the specified global
+ *	temporary relations from pg_global_temp_statistic.  Returns true if any
+ *	rows were deleted.  This is transactional.
+ *
+ *	A session that has never used pg_global_temp_statistic has no rows to
+ *	delete, so we skip opening it in that case.  Otherwise, opening it would
+ *	needlessly create local storage for it.
+ */
+static bool
+gtr_delete_column_statistics(List *relids)
+{
+	Oid			statrelid = GlobalTempStatisticRelationId;
+	bool		tuples_deleted = false;
+	Relation	statrel;
+
+	if (FIND_GTR_ENTRY(statrelid) == NULL)
+		return false;
+
+	statrel = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
+
+	foreach_oid(relid, relids)
+	{
+		ScanKeyData key[1];
+		SysScanDesc scan;
+		HeapTuple	tuple;
+
+		ScanKeyInit(&key[0],
+					Anum_pg_global_temp_statistic_starelid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(relid));
+
+		scan = systable_beginscan(statrel,
+								  GlobalTempStatisticRelidAttnumInhIndexId,
+								  true, NULL, 1, key);
+
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			CatalogTupleDelete(statrel, &tuple->t_self);
+			tuples_deleted = true;
+		}
+
+		systable_endscan(scan);
+	}
+
+	table_close(statrel, RowExclusiveLock);
+
+	return tuples_deleted;
+}
+
+/*
  * gtr_remove_dropped_statistics
  *
  *	Delete this session's column statistics for the relations in gtrs_dropped
@@ -2077,50 +2154,15 @@ ProcessInvalidatedGlobalTempRelations(void)
  *	statistics for it must delete its own.  Otherwise, those rows would be
  *	left behind, and might be mistaken for statistics on a new relation that
  *	reuses the OID.
- *
- *	A session that has never used one of these catalogs has no rows to delete,
- *	so we skip opening the catalog in that case.  Otherwise, opening it would
- *	needlessly create local storage for it.
  */
 static void
 gtr_remove_dropped_statistics(void)
 {
-	Oid			statrelid = GlobalTempStatisticRelationId;
 	Oid			extdatarelid = GlobalTempStatisticExtDataRelationId;
 	int			orig_xact_flags = MyXactFlags;
-	bool		tuples_deleted = false;
-	Relation	statrel;
-	SysScanDesc scan;
-	HeapTuple	tuple;
+	bool		tuples_deleted;
 
-	if (FIND_GTR_ENTRY(statrelid) != NULL)
-	{
-		statrel = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
-
-		foreach_oid(relid, gtrs_dropped)
-		{
-			ScanKeyData key[1];
-
-			ScanKeyInit(&key[0],
-						Anum_pg_global_temp_statistic_starelid,
-						BTEqualStrategyNumber, F_OIDEQ,
-						ObjectIdGetDatum(relid));
-
-			scan = systable_beginscan(statrel,
-									  GlobalTempStatisticRelidAttnumInhIndexId,
-									  true, NULL, 1, key);
-
-			while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-			{
-				CatalogTupleDelete(statrel, &tuple->t_self);
-				tuples_deleted = true;
-			}
-
-			systable_endscan(scan);
-		}
-
-		table_close(statrel, RowExclusiveLock);
-	}
+	tuples_deleted = gtr_delete_column_statistics(gtrs_dropped);
 
 	/*
 	 * pg_global_temp_statistic_ext_data has no column referring back to the
@@ -2131,10 +2173,16 @@ gtr_remove_dropped_statistics(void)
 	 * temporary tables that this session has analyzed.  This also tidies up
 	 * rows for statistics objects dropped by other sessions (since another
 	 * session cannot delete this session's rows), whether or not they were on
-	 * one of the dropped relations.
+	 * one of the dropped relations.  The same applies to statistics objects
+	 * that another session rebuilt with a new OID, as part of changing the
+	 * type of a column.
 	 */
 	if (FIND_GTR_ENTRY(extdatarelid) != NULL)
 	{
+		Relation	statrel;
+		SysScanDesc scan;
+		HeapTuple	tuple;
+
 		statrel = table_open(GlobalTempStatisticExtDataRelationId,
 							 RowExclusiveLock);
 
@@ -2170,6 +2218,52 @@ gtr_remove_dropped_statistics(void)
 	 * otherwise PREPARE TRANSACTION would fail for this transaction, even if
 	 * the user hadn't accessed any temporary relations.
 	 */
+	if ((orig_xact_flags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) == 0)
+		MyXactFlags &= ~XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
+}
+
+/*
+ * gtr_remove_stale_statistics
+ *
+ *	Delete this session's stale column statistics for the specified global
+ *	temporary relations, and forget their recorded statistics versions.
+ *
+ *	This is transactional, and so may be undone by a (sub)rollback, in which
+ *	case the recorded statistics versions are also restored, and the
+ *	relations are queued to be rechecked (see gtr_info_restored()).  Until
+ *	then, the stale statistics are ignored (see
+ *	GlobalTempRelationStatsAreValid()).
+ *
+ *	This is skipped in parallel mode, where we cannot write to the catalogs.
+ *	The stale statistics are then left in place, and ignored, until the
+ *	relation is next analyzed or dropped.
+ */
+static void
+gtr_remove_stale_statistics(List *relids)
+{
+	int			orig_xact_flags = MyXactFlags;
+
+	if (IsInParallelMode())
+		return;
+
+	if (gtr_delete_column_statistics(relids))
+		CommandCounterIncrement();
+
+	foreach_oid(relid, relids)
+	{
+		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
+		GtrInfo    *gtr_info;
+
+		if (gtr_entry == NULL)
+			continue;
+
+		gtr_info = gtr_get_info_for_update(gtr_entry);
+		gtr_info->stats_natts = 0;
+		gtr_info->stats_attversion = InvalidXLogRecPtr;
+		gtr_entry->stats_state = GTR_STATS_VALID;
+	}
+
+	/* See gtr_remove_dropped_statistics() */
 	if ((orig_xact_flags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) == 0)
 		MyXactFlags &= ~XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
 }
@@ -2457,73 +2551,135 @@ GlobalTempRelationHasData(Oid relid)
 }
 
 /*
- * SetGlobalTempRelationHasStatistics
+ * SetGlobalTempRelationStatsVersion
  *
- *	Record that this session has stored column statistics for a global
- *	temporary relation in pg_global_temp_statistic.
+ *	Record that this session is about to store column statistics for a global
+ *	temporary relation in pg_global_temp_statistic, noting the current
+ *	version of the relation's attributes, so that we can tell if they are
+ *	later invalidated by another session changing the type of a column (see
+ *	gtr_stats_are_valid()).  Another session cannot delete this session's
+ *	statistics, so we must check for that ourselves.
  *
- *	This is recorded in the shared usage table, separately from whether the
- *	session has data in the relation, since the statistics may outlive the
- *	data (e.g., if the relation is analyzed, and then truncated, perhaps by
- *	ON COMMIT DELETE ROWS).  Other sessions use this to prevent changes that
- *	would make the statistics invalid, such as rewriting the relation to
- *	change the type of a column (see ATRewriteTables()), since they cannot
- *	delete this session's statistics, and using statistics of the wrong type
- *	could crash the planner.
+ *	The version is recorded for the relation as a whole, rather than for each
+ *	attribute, so if any of the session's existing statistics for the
+ *	relation are stale, they are all deleted first.  Otherwise, statistics
+ *	for other columns that are not about to be overwritten would wrongly be
+ *	treated as valid.
  *
- *	This is not cleared until the relation is discarded or dropped, or the
- *	session ends, and it is not undone by rollback, which errs on the safe
- *	side.
+ *	The recorded version is transactional, so it is undone, along with the
+ *	statistics, by a (sub)rollback.
  */
 void
-SetGlobalTempRelationHasStatistics(Oid relid)
+SetGlobalTempRelationStatsVersion(Oid relid)
 {
 	GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
+	GtrInfo    *gtr_info;
+	AttrNumber	natts;
+	XLogRecPtr	attversion;
+	HeapTuple	tuple;
 
 	/* The relation should be open, so it should have an entry */
 	if (gtr_entry == NULL)
 		elog(ERROR, "cache lookup failed for global temp relation %u", relid);
 
-	gtr_init_usage_table();
-	gtr_set_has_stats(gtr_entry);
+	/* Delete any stale statistics */
+	if (!GlobalTempRelationStatsAreValid(relid))
+	{
+		if (gtr_delete_column_statistics(list_make1_oid(relid)))
+			CommandCounterIncrement();
+	}
+
+	/* Get the current version of the relation's last attribute */
+	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (!HeapTupleIsValid(tuple))
+		elog(ERROR, "cache lookup failed for relation %u", relid);
+	natts = ((Form_pg_class) GETSTRUCT(tuple))->relnatts;
+	ReleaseSysCache(tuple);
+
+	if (natts > 0)
+	{
+		tuple = SearchSysCache2(ATTNUM,
+								ObjectIdGetDatum(relid),
+								Int16GetDatum(natts));
+		if (!HeapTupleIsValid(tuple))
+			elog(ERROR, "cache lookup failed for attribute %d of relation %u",
+				 natts, relid);
+		attversion = ((Form_pg_attribute) GETSTRUCT(tuple))->attversion;
+		ReleaseSysCache(tuple);
+	}
+	else
+		attversion = InvalidXLogRecPtr;
+
+	/* Update the recorded version, if necessary */
+	gtr_info = &gtr_entry->history.info;
+	if (gtr_info->stats_natts != natts ||
+		gtr_info->stats_attversion != attversion)
+	{
+		gtr_info = gtr_get_info_for_update(gtr_entry);
+		gtr_info->stats_natts = natts;
+		gtr_info->stats_attversion = attversion;
+	}
+	gtr_entry->stats_state = GTR_STATS_VALID;
 }
 
 /*
- * OtherSessionHasGlobalTempStatistics
+ * GlobalTempRelationStatsAreValid
  *
- *	Test if any other backend has column statistics for the specified global
- *	temporary relation (see SetGlobalTempRelationHasStatistics()).  As with
- *	OtherSessionHasGlobalTempData(), the caller should have an exclusive lock
- *	on the relation.
+ *	Test whether this session's column statistics for a global temporary
+ *	relation in pg_global_temp_statistic may be used.
+ *
+ *	This returns false if another session has changed the type of any column
+ *	that the statistics might describe (see gtr_stats_are_valid()).  Such
+ *	stale statistics are deleted at the start of the next command (see
+ *	ProcessInvalidatedGlobalTempRelations()), but until then, they must be
+ *	ignored, since the planner may read them in the same command that first
+ *	sees the change.
+ *
+ *	The validity is checked whenever the relation's relcache entry is rebuilt
+ *	(see InitGlobalTempRelation()), which happens when any column is altered,
+ *	so this is normally just a hash table lookup.
  */
 bool
-OtherSessionHasGlobalTempStatistics(Oid relid)
+GlobalTempRelationStatsAreValid(Oid relid)
 {
-	GtrEntry   *gtr_entry;
-	bool		has_stats_locally;
-	GtrSharedUsageKey usage_key;
-	GtrSharedUsageEntry *usage_entry;
-	int			stats_count;
+	GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
 
-	gtr_init_usage_table();
+	/* If we haven't used the relation, we have no statistics for it */
+	if (gtr_entry == NULL)
+		return true;
 
-	gtr_entry = FIND_GTR_ENTRY(relid);
-	has_stats_locally = (gtr_entry != NULL && gtr_entry->has_stats);
+	if (gtr_entry->stats_state == GTR_STATS_UNKNOWN)
+		gtr_entry->stats_state = gtr_stats_are_valid(gtr_entry, NULL) ?
+			GTR_STATS_VALID : GTR_STATS_STALE;
 
-	/* Total stats count (including us) */
-	usage_key.dbid = MyDatabaseId;
-	usage_key.relid = relid;
-	usage_entry = dshash_find(gtr_shared_usage, &usage_key, false);
+	return gtr_entry->stats_state == GTR_STATS_VALID;
+}
 
-	if (usage_entry)
+/*
+ * GlobalTempRelationColumnTypeChanged
+ *
+ *	Called when this session changes the type of a column of a global
+ *	temporary relation, increasing the version of attribute attnum and all
+ *	following attributes to attversion.  The caller deletes this session's
+ *	statistics for the altered column, so if this session's statistics for
+ *	the relation were valid beforehand, update the recorded version to match,
+ *	so that the statistics for the other columns continue to be used, as for
+ *	other kinds of relation.
+ */
+void
+GlobalTempRelationColumnTypeChanged(Oid relid, AttrNumber attnum,
+									XLogRecPtr attversion)
+{
+	GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
+
+	if (gtr_entry != NULL &&
+		gtr_entry->history.info.stats_natts >= attnum)
 	{
-		stats_count = usage_entry->stats_count;
-		dshash_release_lock(gtr_shared_usage, usage_entry);
-	}
-	else
-		stats_count = 0;
+		GtrInfo    *gtr_info = gtr_get_info_for_update(gtr_entry);
 
-	return has_stats_locally ? (stats_count > 1) : (stats_count > 0);
+		gtr_info->stats_attversion = attversion;
+		gtr_entry->stats_state = GTR_STATS_UNKNOWN;
+	}
 }
 
 /*
@@ -2564,6 +2720,7 @@ OtherSessionHasGlobalTempData(Oid relid)
 	if (usage_entry)
 	{
 		usage_count = usage_entry->usage_count;
+		Assert(usage_count > 0);
 		dshash_release_lock(gtr_shared_usage, usage_entry);
 	}
 	else
@@ -2597,9 +2754,8 @@ GetAllGlobalTempRelationsWithData(Oid dbid)
 	dshash_seq_init(&status, gtr_shared_usage, false);
 	while ((usage_entry = dshash_seq_next(&status)) != NULL)
 	{
-		Assert(usage_entry->usage_count > 0 || usage_entry->stats_count > 0);
-		if (usage_entry->usage_count > 0 &&
-			(!OidIsValid(dbid) || usage_entry->key.dbid == dbid))
+		Assert(usage_entry->usage_count > 0);
+		if (!OidIsValid(dbid) || usage_entry->key.dbid == dbid)
 			rels_in_use = lappend_oid(rels_in_use, usage_entry->key.relid);
 	}
 	dshash_seq_term(&status);
@@ -2872,6 +3028,9 @@ DiscardGlobalTempRelations(void)
 		gtr_info->relallfrozen = 0;
 		gtr_info->relfrozenxid = InvalidTransactionId;
 		gtr_info->relminmxid = InvalidMultiXactId;
+		gtr_info->stats_natts = 0;
+		gtr_info->stats_attversion = InvalidXLogRecPtr;
+		gtr_entry->stats_state = GTR_STATS_VALID;
 
 		/* The relation no longer has data (cleared at commit) */
 		gtr_update_has_data(gtr_entry);

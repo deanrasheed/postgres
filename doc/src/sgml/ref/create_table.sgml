@@ -2154,11 +2154,7 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
         <literal>UNIQUE</literal>, or <literal>FOREIGN KEY</literal>
         constraint, or that need to rewrite the table, such as changing a
         column's data type or the table's access method, fail if any other
-        session has data in the table.  Changing a column's data type in a
-        way that requires the table to be rewritten also fails if any other
-        session has per-column statistics for the table, even if it has no
-        data in it, since that session's statistics for the column would no
-        longer be valid.
+        session has data in the table.
         Likewise, <xref linkend="sql-alterdomain"/> fails if a constraint
         being added or validated would need to check data in a global
         temporary table in another session.
@@ -2200,6 +2196,9 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
      Per-column and extended statistics are stored in the global temporary
      catalogs <link linkend="catalog-pg-global-temp-statistic"><structname>pg_global_temp_statistic</structname></link>
      and <link linkend="catalog-pg-global-temp-statistic-ext-data"><structname>pg_global_temp_statistic_ext_data</structname></link>.
+     If another session changes the data type of any of the table's columns,
+     the current session's per-column statistics for the table are
+     discarded, and the table must be analyzed again.
     </para>
 
  </refsect1>

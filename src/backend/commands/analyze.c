@@ -1991,8 +1991,8 @@ update_attstats(Oid relid, bool inh, int natts, VacAttrStats **vacattrstats)
 
 	if (rel_is_global_temp(relid))
 	{
-		/* See SetGlobalTempRelationHasStatistics() */
-		SetGlobalTempRelationHasStatistics(relid);
+		/* Record the attribute version (and delete any stale stats) */
+		SetGlobalTempRelationStatsVersion(relid);
 		sd = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
 		cacheId = GLOBALTEMPSTATRELATTINH;
 	}

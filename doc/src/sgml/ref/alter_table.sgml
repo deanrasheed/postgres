@@ -1614,11 +1614,10 @@ WITH ( MODULUS <replaceable class="parameter">numeric_literal</replaceable>, REM
     a global temporary table in another session.  Otherwise, only the current
     session's data is scanned or rewritten.  Other sessions that are using the
     table, but have no data in it, use the new table definition from then on.
-    Changing a column's data type in a way that requires a rewrite also fails
-    if any other session has per-column statistics for the table (gathered by
-    <command>ANALYZE</command>), even if it has no data in it.  That session
-    can remove its statistics using
-    <link linkend="sql-discard"><command>DISCARD GLOBAL TEMP</command></link>.
+    Changing a column's data type discards other sessions' per-column
+    statistics for the table (gathered by <command>ANALYZE</command>), since
+    they might no longer be valid; those sessions must analyze the table
+    again.
    </para>
 
    <para>

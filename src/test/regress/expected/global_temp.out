@@ -4734,6 +4734,26 @@ SELECT * FROM gtt_stats_count('gtt1');
      3 |         2 |               1
 (1 row)
 
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN b TYPE text;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname 
+---------
+ a
+ c
+(2 rows)
+
+ROLLBACK;
+SELECT attname FROM pg_stats
+ WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;
+ attname 
+---------
+ a
+ b
+ c
+(3 rows)
+
 ALTER TABLE gtt1 ALTER COLUMN b TYPE text;
 SELECT attname FROM pg_stats
  WHERE schemaname = 'global_temp_tests' AND tablename = 'gtt1' ORDER BY 1;

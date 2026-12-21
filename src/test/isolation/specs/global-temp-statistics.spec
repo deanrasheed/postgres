@@ -7,8 +7,8 @@
 # another session's statistics, and sessions can ANALYZE the same table
 # concurrently.  When another session drops a table or statistics object, it
 # can't delete this session's statistics, so this session deletes them itself.
-# Likewise, another session can't change the type of a column if this session
-# has statistics for it, even if it has no data.
+# Likewise, when another session changes the type of a column, this session's
+# statistics for the table become stale, so it ignores and deletes them.
 
 setup
 {
@@ -65,14 +65,20 @@ step ins1 { INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 1
 step an1 { ANALYZE gtt; }
 step trunc1 { TRUNCATE gtt; }
 step stats1 { SELECT * FROM gtt_stats_view ORDER BY 1; }
-step est1 { SELECT row_estimate('SELECT * FROM gtt WHERE a = 1'); }
+step est1 { SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1'''); }
 step rows1 { SELECT * FROM gtt_stats_rows; }
 step disc1 { DISCARD GLOBAL TEMP; }
+step r1 { ROLLBACK; }
 step parted1
 {
   INSERT INTO gtt_parted SELECT x % 2 + 1, x FROM generate_series(1, 100) x;
   ANALYZE gtt_parted;
   TRUNCATE gtt_parted;
+}
+step partedstats1
+{
+  SELECT tablename, attname, inherited FROM pg_stats
+   WHERE tablename LIKE 'gtt_p%' ORDER BY 1, 2, 3;
 }
 
 session s2
@@ -82,7 +88,7 @@ step r2 { ROLLBACK; }
 step ins2 { INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x; }
 step an2 { ANALYZE gtt; }
 step stats2 { SELECT * FROM gtt_stats_view ORDER BY 1; }
-step est2 { SELECT row_estimate('SELECT * FROM gtt WHERE a = 1'); }
+step est2 { SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1'''); }
 step dropstats2 { DROP STATISTICS gtt_stats; }
 step drop2 { DROP TABLE gtt; }
 step type2 { ALTER TABLE gtt ALTER COLUMN a TYPE text; }
@@ -113,11 +119,22 @@ permutation ins1 an1 rows1 dropstats2 stats1 rows1 drop2 rows1
 permutation ins1 b2 ins2 an2 dropstats2 an1 c2 rows1 stats1
 permutation ins2 b1 ins1 an1 dropstats2 c1 rows1 stats1
 
-# A column's type can't be changed by rewriting the table while another
-# session has statistics for it, even if it has no data, since the other
-# session can't use the old statistics with the new type
-permutation ins1 an1 trunc1 type2 disc1 type2
-permutation parted1 partedtype2 disc1 partedtype2
+# Changing the type of a column in another session makes this session's
+# statistics for the table stale.  They are ignored by the planner, and
+# deleted at the start of the next command.  If that deletion is rolled back,
+# it is redone.  The table can then be analyzed again.
+permutation ins1 an1 trunc1 est1 type2 est1 stats1 rows1 ins1 an1 stats1
+permutation ins1 an1 trunc1 type2 b1 rows1 r1 rows1
+permutation ins1 an1 trunc1 b1 rows1 type2 stats1 rows1 r1 rows1 est1
 
-# Changes that don't rewrite the column are allowed
-permutation ins1 an1 trunc1 typemod2 addcol2 stats1
+# If the change is seen while planning a query (after waiting for the lock
+# on the table), the stale statistics are ignored by that query
+permutation ins1 an1 trunc1 est1 b2 type2 est1 c2 rows1
+
+# This also applies to the parent and partitions of a partitioned table
+permutation parted1 partedstats1 partedtype2 partedstats1
+
+# Any change to a column's type, even one that doesn't rewrite it, makes the
+# statistics stale, since it changes the attribute versions, but adding a
+# column doesn't
+permutation ins1 an1 trunc1 addcol2 stats1 typemod2 stats1

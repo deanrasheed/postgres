@@ -5837,11 +5837,7 @@ examine_variable(PlannerInfo *root, Node *node, int varRelid,
 						else if (index->indpred == NIL)
 						{
 							vardata->statsTuple =
-								SearchSysCache3(rel_is_global_temp(index->indexoid) ?
-												GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-												ObjectIdGetDatum(index->indexoid),
-												Int16GetDatum(pos + 1),
-												BoolGetDatum(false));
+								get_column_stats_tuple(index->indexoid, pos + 1, false);
 							vardata->freefunc = ReleaseSysCache;
 
 							if (HeapTupleIsValid(vardata->statsTuple))
@@ -6069,11 +6065,8 @@ examine_simple_variable(PlannerInfo *root, Var *var,
 		 * Plain table or parent of an inheritance appendrel, so look up the
 		 * column in pg_statistic
 		 */
-		vardata->statsTuple = SearchSysCache3(rel_is_global_temp(rte->relid) ?
-											  GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-											  ObjectIdGetDatum(rte->relid),
-											  Int16GetDatum(var->varattno),
-											  BoolGetDatum(rte->inh));
+		vardata->statsTuple = get_column_stats_tuple(rte->relid, var->varattno,
+													 rte->inh);
 		vardata->freefunc = ReleaseSysCache;
 
 		if (HeapTupleIsValid(vardata->statsTuple))
@@ -6639,11 +6632,7 @@ examine_indexcol_variable(PlannerInfo *root, IndexOptInfo *index,
 		}
 		else
 		{
-			vardata->statsTuple = SearchSysCache3(rel_is_global_temp(relid) ?
-												  GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-												  ObjectIdGetDatum(relid),
-												  Int16GetDatum(colnum),
-												  BoolGetDatum(rte->inh));
+			vardata->statsTuple = get_column_stats_tuple(relid, colnum, rte->inh);
 			vardata->freefunc = ReleaseSysCache;
 		}
 	}
@@ -6666,11 +6655,7 @@ examine_indexcol_variable(PlannerInfo *root, IndexOptInfo *index,
 		}
 		else
 		{
-			vardata->statsTuple = SearchSysCache3(rel_is_global_temp(relid) ?
-												  GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-												  ObjectIdGetDatum(relid),
-												  Int16GetDatum(colnum),
-												  BoolGetDatum(false));
+			vardata->statsTuple = get_column_stats_tuple(relid, colnum, false);
 			vardata->freefunc = ReleaseSysCache;
 		}
 	}
@@ -9171,11 +9156,7 @@ brincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 			else
 			{
 				vardata.statsTuple =
-					SearchSysCache3(rel_is_global_temp(rte->relid) ?
-									GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-									ObjectIdGetDatum(rte->relid),
-									Int16GetDatum(attnum),
-									BoolGetDatum(false));
+					get_column_stats_tuple(rte->relid, attnum, false);
 				vardata.freefunc = ReleaseSysCache;
 			}
 		}
@@ -9202,11 +9183,8 @@ brincostestimate(PlannerInfo *root, IndexPath *path, double loop_count,
 			}
 			else
 			{
-				vardata.statsTuple = SearchSysCache3(rel_is_global_temp(index->indexoid) ?
-													 GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-													 ObjectIdGetDatum(index->indexoid),
-													 Int16GetDatum(attnum),
-													 BoolGetDatum(false));
+				vardata.statsTuple = get_column_stats_tuple(index->indexoid,
+															attnum, false);
 				vardata.freefunc = ReleaseSysCache;
 			}
 		}
