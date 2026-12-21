@@ -2272,9 +2272,12 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 		AccessExclusiveLock : ShareUpdateExclusiveLock;
 
 	/*
-	 * VACUUM FULL is not supported for global temporary tables (see below),
-	 * so don't take AccessExclusiveLock on them, which would needlessly block
-	 * other sessions.
+	 * VACUUM FULL of a global temporary table only rewrites this session's
+	 * storage, so it only needs ShareUpdateExclusiveLock (see
+	 * RepackLockLevel()), and taking AccessExclusiveLock would needlessly
+	 * block other sessions.  The lock mode is chosen before locking the
+	 * relation, which is safe because a relation's persistence can never
+	 * change to or from global temporary.
 	 */
 	if (lmode == AccessExclusiveLock && rel_is_global_temp(relid))
 		lmode = ShareUpdateExclusiveLock;
@@ -2291,41 +2294,19 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 		return false;
 	}
 
-	if (RelationIsGlobalTemp(rel))
+	/*
+	 * Silently ignore global temporary relations that have no data in this
+	 * session.  Trying to vacuum these would fail, since they have no frozen
+	 * XIDs.  Note that this captures all partitioned global temporary tables,
+	 * since they never have storage, and we handle this the same as below.
+	 */
+	if (RelationIsGlobalTemp(rel) && !GlobalTempRelationHasData(relid))
 	{
-		/*
-		 * VACUUM FULL is not supported for global temporary relations yet.
-		 * Skip them, with a warning if the relation was explicitly named.
-		 */
-		if (params.options & VACOPT_FULL)
-		{
-			if (relation != NULL)
-				ereport(WARNING,
-						errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						errmsg("skipping \"%s\" --- VACUUM FULL is not supported for global temporary tables",
-							   RelationGetRelationName(rel)));
-			relation_close(rel, lmode);
-			PopActiveSnapshot();
-			CommitTransactionCommand();
-			/* It's OK to proceed with ANALYZE on this table */
-			return true;
-		}
-
-		/*
-		 * Silently ignore global temporary relations that have no data in
-		 * this session.  Trying to vacuum these would fail, since they have
-		 * no frozen XIDs.  Note that this captures all partitioned global
-		 * temporary tables, since they never have storage, and we handle this
-		 * the same as below.
-		 */
-		if (!GlobalTempRelationHasData(relid))
-		{
-			relation_close(rel, lmode);
-			PopActiveSnapshot();
-			CommitTransactionCommand();
-			/* It's OK to proceed with ANALYZE on this table */
-			return true;
-		}
+		relation_close(rel, lmode);
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+		/* It's OK to proceed with ANALYZE on this table */
+		return true;
 	}
 
 	/*
