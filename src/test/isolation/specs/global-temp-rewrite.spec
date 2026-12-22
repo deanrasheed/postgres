@@ -140,6 +140,7 @@ step pmk2
 step nins2 { INSERT INTO gttn VALUES (1, 'x'), (2, 'y'); }
 step ntoast2 { ALTER TABLE gttn ADD COLUMN c text; }
 step ntype2 { ALTER TABLE gttn ALTER COLUMN b TYPE varchar(20); }
+step nrew2 { ALTER TABLE gttn ALTER COLUMN a TYPE bigint; }
 step nsel2
 {
   SET LOCAL enable_seqscan = off;
@@ -211,3 +212,8 @@ permutation ins1 b2 sel2 alter1 c2 def1 sel1 ins2b sel2x
 # A rewriting ALTER TABLE that also changes the tablespace sets it in pg_class
 # too, so sessions that start using the table later use the new tablespace
 permutation mkts1 ins1 altts1 where1 ins2 where2 sel2 tsdef1 where1 disc2 dropts1
+
+# Without that, the tablespace in pg_class is unchanged, even if this session's
+# storage is still in the old tablespace
+permutation mkts1 nmk1 disc1 nins2 nts1 nrew2 cat1 b2 nsel2 c2 ndrop1 used2
+            dropts1
