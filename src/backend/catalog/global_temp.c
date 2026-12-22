@@ -1941,6 +1941,7 @@ InitGlobalTempRelation(Relation relation)
 	bool		transactional;
 	bool		new_entry;
 	bool		new_index_storage = false;
+	bool		new_index_invalid = false;
 
 	/*
 	 * Cannot create storage during parallel operation.  Checks in the planner
@@ -2079,13 +2080,7 @@ InitGlobalTempRelation(Relation relation)
 
 				relation->rd_index->indisvalid = false;
 				relation->rd_index->indisready = false;
-
-				/*
-				 * Any partitioned index ancestors are then also invalid in
-				 * this session.
-				 */
-				if (relation->rd_rel->relispartition)
-					GlobalTempIndexValidityChanged(RelationGetRelid(relation));
+				new_index_invalid = true;
 			}
 		}
 
@@ -2127,6 +2122,16 @@ InitGlobalTempRelation(Relation relation)
 
 	/* Track our use of the relation, if we haven't already done so */
 	RegisterGlobalTempRelation(relation, transactional);
+
+	/*
+	 * If we marked an index as invalid, any partitioned index ancestors are
+	 * then also invalid in this session.  This must not be done until the
+	 * index's session-local information has been recorded, since it accesses
+	 * the catalogs, which might process invalidation messages that cause the
+	 * index's relcache entry to be rebuilt.
+	 */
+	if (new_index_invalid && relation->rd_rel->relispartition)
+		GlobalTempIndexValidityChanged(RelationGetRelid(relation));
 
 	/*
 	 * If we created storage for an index, make it last for as long as the
@@ -3271,6 +3276,7 @@ DiscardGlobalTempRelations(void)
 		Relation	rel;
 		RelFileNumber newrelfilenumber;
 		GtrInfo    *gtr_info;
+		bool		validity_changed = false;
 
 		/*
 		 * Schedule the relation's current storage for deletion and allocate a
@@ -3346,7 +3352,7 @@ DiscardGlobalTempRelations(void)
 		{
 			gtr_info->indisvalid = true;
 			gtr_info->indisready = true;
-			GlobalTempIndexValidityChanged(relid);
+			validity_changed = true;
 		}
 
 		/* The relation no longer has data (cleared at commit) */
@@ -3373,6 +3379,10 @@ DiscardGlobalTempRelations(void)
 
 		/* Forget its ON COMMIT action */
 		remove_on_commit_action(relid);
+
+		/* The validity of any partitioned index ancestors may have changed */
+		if (validity_changed)
+			GlobalTempIndexValidityChanged(relid);
 	}
 
 	list_free(relids);
