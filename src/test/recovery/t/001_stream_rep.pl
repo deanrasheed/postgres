@@ -122,14 +122,16 @@ $result = $node_standby_2->safe_psql('postgres', "SELECT * FROM seq1");
 print "standby 2: $result\n";
 is($result, qq(33|0|t), 'check streamed sequence content on standby 2');
 
-# Global temporary sequences are inaccessible on standbys too
-foreach my $query ("SELECT * FROM gtseq", "SELECT nextval('gtseq')",
-	"SELECT setval('gtseq', 10)")
+# Global temporary sequences can only be read on standbys, and have their
+# initial state
+$result = $node_standby_1->safe_psql('postgres', "SELECT * FROM gtseq");
+is($result, qq(1|0|f), 'global temporary sequence content on standby 1');
+foreach my $query ("SELECT nextval('gtseq')", "SELECT setval('gtseq', 10)")
 {
 	($ret, $stdout, $stderr) = $node_standby_1->psql('postgres', $query);
 	like(
 		$stderr,
-		qr/ERROR:  cannot access temporary or unlogged relations during recovery/,
+		qr/ERROR:  cannot execute (nextval|setval)\(\) during recovery/,
 		"\"$query\" fails on standby 1");
 }
 

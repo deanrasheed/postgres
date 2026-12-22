@@ -733,14 +733,12 @@ nextval_internal(Oid relid, bool check_permissions)
 	/*
 	 * Read-only transactions may only modify session-local sequences.  A
 	 * global temporary sequence is session-local, but like other global
-	 * temporary relations, it is inaccessible during recovery.
+	 * temporary relations, it can only be read during recovery.
 	 */
 	if (!RelationDataIsSessionLocal(seqrel))
 		PreventCommandIfReadOnly("nextval()");
-	else if (RelationIsGlobalTemp(seqrel) && RecoveryInProgress())
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot access temporary or unlogged relations during recovery"));
+	else if (RelationIsGlobalTemp(seqrel))
+		PreventCommandDuringRecovery("nextval()");
 
 	/*
 	 * Forbid this during parallel operation because, to make it work, the
@@ -1058,14 +1056,12 @@ SetSequence(Oid relid, int64 next, bool iscalled)
 	/*
 	 * Read-only transactions may only modify session-local sequences.  A
 	 * global temporary sequence is session-local, but like other global
-	 * temporary relations, it is inaccessible during recovery.
+	 * temporary relations, it can only be read during recovery.
 	 */
 	if (!RelationDataIsSessionLocal(seqrel))
 		PreventCommandIfReadOnly("setval()");
-	else if (RelationIsGlobalTemp(seqrel) && RecoveryInProgress())
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot access temporary or unlogged relations during recovery"));
+	else if (RelationIsGlobalTemp(seqrel))
+		PreventCommandDuringRecovery("setval()");
 
 	/*
 	 * Forbid this during parallel operation because, to make it work, the

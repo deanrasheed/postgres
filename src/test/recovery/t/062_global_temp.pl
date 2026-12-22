@@ -20,6 +20,7 @@ CREATE GLOBAL TEMP TABLE gtt_delete (a int) ON COMMIT DELETE ROWS;
 CREATE GLOBAL TEMP TABLE gtt_drop (a int);
 CREATE GLOBAL TEMP TABLE gtt_parted (a int) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt_p1 PARTITION OF gtt_parted FOR VALUES IN (1);
+CREATE GLOBAL TEMP SEQUENCE gts;
 CREATE TABLE perm AS SELECT 1 AS a;
 ));
 
@@ -41,6 +42,9 @@ is( $standby->safe_psql(
 		'postgres', 'COPY gtt TO STDOUT; COPY gtt_parted TO STDOUT;'),
 	'',
 	'can use COPY TO on standby');
+
+is( $standby->safe_psql('postgres', 'SELECT last_value, is_called FROM gts;'),
+	'1|f', 'global temporary sequence has its initial state on standby');
 
 # Transactions can commit, after using an ON COMMIT DELETE ROWS table
 is( $standby->safe_psql(
@@ -70,6 +74,7 @@ foreach my $sql (
 	'SELECT * FROM gtt FOR UPDATE',
 	'COPY gtt FROM STDIN',
 	'TRUNCATE gtt',
+	q(SELECT nextval('gts')),
 	'DROP TABLE gtt')
 {
 	my ($ret, $stdout, $stderr) = $standby->psql('postgres', $sql);
@@ -105,6 +110,8 @@ is( $session->query_safe(
 	),
 	"1\n0",
 	'ON COMMIT DELETE ROWS works after promotion');
+is($session->query_safe(q(SELECT nextval('gts');)),
+	'1', 'sequence usable after promotion');
 is($session->query_safe('DISCARD GLOBAL TEMP; SELECT count(*) FROM gtt;'),
 	'0', 'DISCARD works after promotion');
 $session->quit;
