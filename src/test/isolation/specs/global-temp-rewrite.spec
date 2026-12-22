@@ -76,6 +76,37 @@ step altts1
   ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
     SET TABLESPACE regress_gtt_tblspc;
 }
+step pmk1
+{
+  CREATE GLOBAL TEMP TABLE gttp (a int, b varchar(10)) PARTITION BY LIST (a);
+  CREATE INDEX gttp_b_idx ON gttp (b);
+}
+step pts1
+{
+  ALTER TABLE gttp SET TABLESPACE regress_gtt_tblspc;
+  ALTER INDEX gttp_b_idx SET TABLESPACE regress_gtt_tblspc;
+}
+step nmk1
+{
+  CREATE GLOBAL TEMP TABLE gttn (a int, b varchar(10));
+  CREATE INDEX gttn_b_idx ON gttn (b);
+}
+step nts1
+{
+  ALTER TABLE gttn SET TABLESPACE regress_gtt_tblspc;
+  ALTER INDEX gttn_b_idx SET TABLESPACE regress_gtt_tblspc;
+}
+step cat1
+{
+  SELECT regexp_replace(c.relname, '\d+', 'NNN') AS relname, t.spcname
+    FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+   WHERE c.relname ~ '^gtt[np]' OR
+         c.oid IN (SELECT reltoastrelid FROM pg_class WHERE relname ~ '^gtt[np]')
+   ORDER BY 1;
+}
+step pdrop1 { DROP TABLE gttp; }
+step ndrop1 { DROP TABLE gttn; }
+step disc1 { DISCARD GLOBAL TEMP; }
 step def1
 {
   SELECT a.attname, format_type(a.atttypid, a.atttypmod), am.amname
@@ -101,6 +132,20 @@ step disc2 { DISCARD GLOBAL TEMP; }
 step where2 { SELECT * FROM gtt_tablespaces ORDER BY 1; }
 step del2 { DELETE FROM gtt; }
 step sel2x { SELECT key, pg_typeof(key), val, extra FROM gtt ORDER BY key; }
+step popen2 { SELECT * FROM gttp; }
+step pmk2
+{
+  CREATE GLOBAL TEMP TABLE gttp1 PARTITION OF gttp FOR VALUES IN (1);
+}
+step nins2 { INSERT INTO gttn VALUES (1, 'x'), (2, 'y'); }
+step ntoast2 { ALTER TABLE gttn ADD COLUMN c text; }
+step ntype2 { ALTER TABLE gttn ALTER COLUMN b TYPE varchar(20); }
+step nsel2
+{
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_bitmapscan = off;
+  SELECT a, b FROM gttn WHERE b = 'x';
+}
 step tsdef2
 {
   ALTER TABLE gtt SET TABLESPACE pg_default;
@@ -137,6 +182,16 @@ permutation mkts1 ts1 tsidx1 ins2 where2 tsdef1 where1 dropts1 disc2 dropts1
 # Moving the table back to its original tablespace, in a session that still
 # has its storage there, changes the tablespace in pg_class too
 permutation mkts1 ins1 ins2 ts1 tsidx1 tsdef2 where1 where2 sel2 dropts1 tsdef1 where1 dropts1
+
+# After the table or an index has been moved by another session, DDL in a
+# session that still has its storage in the old tablespace uses the new
+# tablespace from pg_class, when creating a partition and its indexes, adding a
+# TOAST table, or recreating an index after a column type change
+permutation mkts1 pmk1 popen2 pts1 pmk2 cat1 pdrop1 used2 dropts1
+permutation mkts1 nmk1 disc1 nins2 nts1 ntoast2 cat1 b2 nsel2 c2 ndrop1
+            used2 dropts1
+permutation mkts1 nmk1 disc1 nins2 nts1 ntype2 cat1 b2 nsel2 c2 ndrop1
+            used2 dropts1
 
 # A rewriting ALTER TABLE fails if another session has data in the table
 permutation ins1 ins2 alter1 setam1 def1 sel1 sel2

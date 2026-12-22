@@ -2286,7 +2286,7 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 		CacheInvalidateRelcacheByTuple(reltup2);
 	}
 
-	/* Schedule gtt_frozenxid and gtt_minmxid to be updated on commit */
+	/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
 	UpdateGlobalTempFrozenXids(false);
 
 	/*

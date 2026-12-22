@@ -297,6 +297,140 @@ gtt_pkey|pg_default       |pg_default
 
 step dropts1: DROP TABLESPACE regress_gtt_tblspc;
 
+starting permutation: mkts1 pmk1 popen2 pts1 pmk2 cat1 pdrop1 used2 dropts1
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
+step pmk1: 
+  CREATE GLOBAL TEMP TABLE gttp (a int, b varchar(10)) PARTITION BY LIST (a);
+  CREATE INDEX gttp_b_idx ON gttp (b);
+
+step popen2: SELECT * FROM gttp;
+a|b
+-+-
+(0 rows)
+
+step pts1: 
+  ALTER TABLE gttp SET TABLESPACE regress_gtt_tblspc;
+  ALTER INDEX gttp_b_idx SET TABLESPACE regress_gtt_tblspc;
+
+step pmk2: 
+  CREATE GLOBAL TEMP TABLE gttp1 PARTITION OF gttp FOR VALUES IN (1);
+
+step cat1: 
+  SELECT regexp_replace(c.relname, '\d+', 'NNN') AS relname, t.spcname
+    FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+   WHERE c.relname ~ '^gtt[np]' OR
+         c.oid IN (SELECT reltoastrelid FROM pg_class WHERE relname ~ '^gtt[np]')
+   ORDER BY 1;
+
+relname      |spcname           
+-------------+------------------
+gttp         |regress_gtt_tblspc
+gttpNNN      |regress_gtt_tblspc
+gttpNNN_b_idx|regress_gtt_tblspc
+gttp_b_idx   |regress_gtt_tblspc
+(4 rows)
+
+step pdrop1: DROP TABLE gttp;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
+
+starting permutation: mkts1 nmk1 disc1 nins2 nts1 ntoast2 cat1 b2 nsel2 c2 ndrop1 used2 dropts1
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
+step nmk1: 
+  CREATE GLOBAL TEMP TABLE gttn (a int, b varchar(10));
+  CREATE INDEX gttn_b_idx ON gttn (b);
+
+step disc1: DISCARD GLOBAL TEMP;
+step nins2: INSERT INTO gttn VALUES (1, 'x'), (2, 'y');
+step nts1: 
+  ALTER TABLE gttn SET TABLESPACE regress_gtt_tblspc;
+  ALTER INDEX gttn_b_idx SET TABLESPACE regress_gtt_tblspc;
+
+step ntoast2: ALTER TABLE gttn ADD COLUMN c text;
+step cat1: 
+  SELECT regexp_replace(c.relname, '\d+', 'NNN') AS relname, t.spcname
+    FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+   WHERE c.relname ~ '^gtt[np]' OR
+         c.oid IN (SELECT reltoastrelid FROM pg_class WHERE relname ~ '^gtt[np]')
+   ORDER BY 1;
+
+relname     |spcname           
+------------+------------------
+gttn        |regress_gtt_tblspc
+gttn_b_idx  |regress_gtt_tblspc
+pg_toast_NNN|regress_gtt_tblspc
+(3 rows)
+
+step b2: BEGIN;
+step nsel2: 
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_bitmapscan = off;
+  SELECT a, b FROM gttn WHERE b = 'x';
+
+a|b
+-+-
+1|x
+(1 row)
+
+step c2: COMMIT;
+step ndrop1: DROP TABLE gttn;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
+
+starting permutation: mkts1 nmk1 disc1 nins2 nts1 ntype2 cat1 b2 nsel2 c2 ndrop1 used2 dropts1
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
+step nmk1: 
+  CREATE GLOBAL TEMP TABLE gttn (a int, b varchar(10));
+  CREATE INDEX gttn_b_idx ON gttn (b);
+
+step disc1: DISCARD GLOBAL TEMP;
+step nins2: INSERT INTO gttn VALUES (1, 'x'), (2, 'y');
+step nts1: 
+  ALTER TABLE gttn SET TABLESPACE regress_gtt_tblspc;
+  ALTER INDEX gttn_b_idx SET TABLESPACE regress_gtt_tblspc;
+
+step ntype2: ALTER TABLE gttn ALTER COLUMN b TYPE varchar(20);
+step cat1: 
+  SELECT regexp_replace(c.relname, '\d+', 'NNN') AS relname, t.spcname
+    FROM pg_class c LEFT JOIN pg_tablespace t ON t.oid = c.reltablespace
+   WHERE c.relname ~ '^gtt[np]' OR
+         c.oid IN (SELECT reltoastrelid FROM pg_class WHERE relname ~ '^gtt[np]')
+   ORDER BY 1;
+
+relname   |spcname           
+----------+------------------
+gttn      |regress_gtt_tblspc
+gttn_b_idx|regress_gtt_tblspc
+(2 rows)
+
+step b2: BEGIN;
+step nsel2: 
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_bitmapscan = off;
+  SELECT a, b FROM gttn WHERE b = 'x';
+
+a|b
+-+-
+1|x
+(1 row)
+
+step c2: COMMIT;
+step ndrop1: DROP TABLE gttn;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel|has_data
+---+--------
+(0 rows)
+
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
+
 starting permutation: ins1 ins2 alter1 setam1 def1 sel1 sel2
 step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
 step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');

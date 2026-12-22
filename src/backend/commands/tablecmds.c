@@ -3984,20 +3984,10 @@ CheckRelationTableSpaceMove(Relation rel, Oid newTableSpaceId)
 	if (newTableSpaceId == oldTableSpaceId ||
 		(newTableSpaceId == MyDatabaseTableSpace && oldTableSpaceId == 0))
 	{
-		HeapTuple	tuple;
-
 		if (!RelationIsGlobalTemp(rel))
 			return false;
 
-		/* NB: get_rel_tablespace() would return the session-local value */
-		tuple = SearchSysCache1(RELOID,
-								ObjectIdGetDatum(RelationGetRelid(rel)));
-		if (!HeapTupleIsValid(tuple))
-			elog(ERROR, "cache lookup failed for relation %u",
-				 RelationGetRelid(rel));
-		oldTableSpaceId = ((Form_pg_class) GETSTRUCT(tuple))->reltablespace;
-		ReleaseSysCache(tuple);
-
+		oldTableSpaceId = get_rel_tablespace(RelationGetRelid(rel));
 		if (newTableSpaceId == oldTableSpaceId ||
 			(newTableSpaceId == MyDatabaseTableSpace && oldTableSpaceId == 0))
 			return false;
@@ -17799,8 +17789,18 @@ TryReuseIndex(Oid oldId, IndexStmt *stmt)
 	{
 		Relation	irel = index_open(oldId, NoLock);
 
-		/* If it's a partitioned index, there is no storage to share. */
-		if (irel->rd_rel->relkind != RELKIND_PARTITIONED_INDEX)
+		/*
+		 * If it's a partitioned index, there is no storage to share.
+		 *
+		 * The new index will be created in the tablespace recorded in
+		 * pg_class.  For a global temporary index, this session's storage
+		 * might be in a different tablespace, if another session moved the
+		 * index after this session started using it, in which case it cannot
+		 * be reused.
+		 */
+		if (irel->rd_rel->relkind != RELKIND_PARTITIONED_INDEX &&
+			(!RelationIsGlobalTemp(irel) ||
+			 irel->rd_rel->reltablespace == get_rel_tablespace(oldId)))
 		{
 			stmt->oldNumber = irel->rd_locator.relNumber;
 			stmt->oldCreateSubid = irel->rd_createSubid;
