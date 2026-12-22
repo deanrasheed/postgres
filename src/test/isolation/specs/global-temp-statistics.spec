@@ -69,6 +69,8 @@ step est1 { SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1'''); }
 step rows1 { SELECT * FROM gtt_stats_rows; }
 step disc1 { DISCARD GLOBAL TEMP; }
 step r1 { ROLLBACK; }
+step prep1 { PREPARE TRANSACTION 'gtt_stats'; }
+step cprep1 { COMMIT PREPARED 'gtt_stats'; }
 step parted1
 {
   INSERT INTO gtt_parted SELECT x % 2 + 1, x FROM generate_series(1, 100) x;
@@ -138,3 +140,13 @@ permutation parted1 partedstats1 partedtype2 partedstats1
 # statistics stale, since it changes the attribute versions, but adding a
 # column doesn't
 permutation ins1 an1 trunc1 addcol2 stats1 typemod2 stats1
+
+# A transaction that only reads the statistics catalogs can be prepared, even
+# if that is the first time that the session has used them.  Both sessions can
+# continue to use the statistics catalogs while it is prepared.
+permutation b1 stats1 prep1 ins1 an1 stats1 ins2 an2 stats2 cprep1 stats1
+permutation ins1 an1 b1 stats1 prep1 disc1 stats1 drop2 cprep1
+
+# A transaction that has modified them cannot be prepared
+permutation ins1 b1 an1 stats1 prep1 stats1
+permutation ins1 an1 b1 stats1 disc1 prep1 stats1

@@ -1,4 +1,3 @@
-unused step name: disc1
 Parsed test spec with 2 sessions
 
 starting permutation: ins1 an1 stats2 ins2 an2 stats1 stats2 est1 est2
@@ -401,4 +400,115 @@ name     |n_distinct                              |most_common_vals
 ---------+----------------------------------------+----------------
 gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
 (1 row)
+
+
+starting permutation: b1 stats1 prep1 ins1 an1 stats1 ins2 an2 stats2 cprep1 stats1
+step b1: BEGIN;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step ins2: INSERT INTO gtt SELECT x % 10, x % 10, x % 10 FROM generate_series(1, 100) x;
+step an2: ANALYZE gtt;
+step stats2: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                               |most_common_vals     
+---------+-----------------------------------------+---------------------
+a        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+b        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+c        |10                                       |{0,1,2,3,4,5,6,7,8,9}
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 10}]|                     
+(4 rows)
+
+step cprep1: COMMIT PREPARED 'gtt_stats';
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+
+starting permutation: ins1 an1 b1 stats1 prep1 disc1 stats1 drop2 cprep1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step b1: BEGIN;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+step disc1: DISCARD GLOBAL TEMP;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+step drop2: DROP TABLE gtt;
+step cprep1: COMMIT PREPARED 'gtt_stats';
+
+starting permutation: ins1 b1 an1 stats1 prep1 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step b1: BEGIN;
+step an1: ANALYZE gtt;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name|n_distinct|most_common_vals
+----+----------+----------------
+(0 rows)
+
+
+starting permutation: ins1 an1 b1 stats1 disc1 prep1 stats1
+step ins1: INSERT INTO gtt SELECT x % 4, x % 4, x % 4 FROM generate_series(1, 100) x;
+step an1: ANALYZE gtt;
+step b1: BEGIN;
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
+
+step disc1: DISCARD GLOBAL TEMP;
+step prep1: PREPARE TRANSACTION 'gtt_stats';
+ERROR:  cannot PREPARE a transaction that has operated on temporary objects
+step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
+name     |n_distinct                              |most_common_vals
+---------+----------------------------------------+----------------
+a        |4                                       |{0,1,2,3}       
+b        |4                                       |{0,1,2,3}       
+c        |4                                       |{0,1,2,3}       
+gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
+(4 rows)
 
