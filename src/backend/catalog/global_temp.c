@@ -23,6 +23,8 @@
  * global temporary relation, including the creation of local storage.  If
  * a global temporary relation is first opened in a (sub)transaction which
  * is then rolled back, it is reinitialized the next time it is opened.
+ * The exception is an index, whose initialization is only rolled back if the
+ * creation of its table's storage is too (see gtr_tie_index_to_heap_storage()).
  * When the backend exits, all locally created storage is deleted.
  *
  * Relcache invalidation messages are passed on to code here so that it can
@@ -184,6 +186,21 @@ static bool eoxact_list_overflowed = false;
 	} while (0)
 
 /*
+ * GtrStorageOwner
+ *
+ *	Linked list recording the relation that owns some storage, and any previous
+ *	owners it had, if ownership was transferred in the current transaction (see
+ *	TransferGlobalTempRelationStorage()).  As with GtrInfoHistory, this allows
+ *	the previous owner to be restored on rollback or subrollback.
+ */
+typedef struct GtrStorageOwner
+{
+	Oid			relid;			/* OID of relation owning the storage */
+	SubTransactionId subid;		/* subxact ID in which it was transferred */
+	struct GtrStorageOwner *prev;	/* previous owner, for (sub)rollback */
+} GtrStorageOwner;
+
+/*
  * gtr_storage
  *
  *	Hash table to track storage created by this backend for global temporary
@@ -192,7 +209,7 @@ static bool eoxact_list_overflowed = false;
 typedef struct GtrStorageEntry
 {
 	RelFileLocator rlocator;	/* lookup key: relfilelocator of storage */
-	Oid			relid;			/* OID of relation owning the storage */
+	GtrStorageOwner owner;		/* relation owning the storage */
 	bool		is_nonempty;	/* is the storage non-empty? */
 	SubTransactionId created_subid; /* storage was created in current xact */
 	SubTransactionId dropped_subid; /* dropped with another subid set */
@@ -336,6 +353,10 @@ const ShmemCallbacks GlobalTempRelShmemCallbacks = {
  *
  *	NOTE: Storage is deleted non-transactionally, and cannot be rolled back.
  *	This is fine for an exit callback, but not for any other purposes.
+ *
+ *	If the backend is exiting in the middle of a transaction, this is called
+ *	before ShutdownPostgres(), so we must abort the transaction ourselves
+ *	first, so that its cleanup doesn't try to use the storage deleted here.
  */
 static void
 gtr_delete_all_storage_on_exit(int code, Datum arg)
@@ -343,6 +364,9 @@ gtr_delete_all_storage_on_exit(int code, Datum arg)
 	ProcNumber	backend;
 	HASH_SEQ_STATUS status;
 	GtrStorageEntry *storage_entry;
+
+	/* Get out of any transaction */
+	AbortOutOfAnyTransaction();
 
 	/* Loop over all storage created and delete it */
 	backend = ProcNumberForTempRelations();
@@ -435,6 +459,29 @@ static void
 AtEOXact_CleanupStorage(GtrStorageEntry *storage_entry, bool isCommit)
 {
 	/*
+	 * If the storage was transferred to a different relation in this
+	 * transaction, forget its previous owner on commit, or restore it on
+	 * rollback.
+	 */
+	if (storage_entry->owner.subid != InvalidSubTransactionId)
+	{
+		GtrStorageOwner *prev = storage_entry->owner.prev;
+
+		/* The saved owner should be the one prior to this transaction */
+		Assert(prev != NULL &&
+			   prev->subid == InvalidSubTransactionId &&
+			   prev->prev == NULL);
+
+		if (isCommit)
+		{
+			storage_entry->owner.subid = InvalidSubTransactionId;
+			storage_entry->owner.prev = NULL;
+		}
+		else
+			storage_entry->owner = *prev;
+	}
+
+	/*
 	 * If the storage no longer exists after this transaction ends, the global
 	 * temporary relation that was using it may no longer have any storage.
 	 * Mark the relation as invalid and remove the storage hash entry, forcing
@@ -445,7 +492,7 @@ AtEOXact_CleanupStorage(GtrStorageEntry *storage_entry, bool isCommit)
 	if ((isCommit && storage_entry->dropped_subid != InvalidSubTransactionId) ||
 		(!isCommit && storage_entry->created_subid != InvalidSubTransactionId))
 	{
-		gtr_storage_dropped(storage_entry->relid, storage_entry->rlocator);
+		gtr_storage_dropped(storage_entry->owner.relid, storage_entry->rlocator);
 	}
 	else
 	{
@@ -469,6 +516,30 @@ AtEOSubXact_CleanupStorage(GtrStorageEntry *storage_entry, bool isCommit,
 						   SubTransactionId parentSubid)
 {
 	/*
+	 * Was the storage transferred to a different relation in the current
+	 * subtransaction?
+	 *
+	 * On subcommit, mark it as transferred in the parent, instead, and
+	 * discard the previous owner, if that was also set in the parent.  On
+	 * subrollback, restore the previous owner.
+	 */
+	if (storage_entry->owner.subid == mySubid)
+	{
+		GtrStorageOwner *prev = storage_entry->owner.prev;
+
+		Assert(prev != NULL && prev->subid <= parentSubid);
+
+		if (isCommit)
+		{
+			storage_entry->owner.subid = parentSubid;
+			if (prev->subid == parentSubid)
+				storage_entry->owner.prev = prev->prev;
+		}
+		else
+			storage_entry->owner = *prev;
+	}
+
+	/*
 	 * Is it storage created in the current subtransaction?
 	 *
 	 * During subcommit, mark it as belonging to the parent, instead, as long
@@ -488,7 +559,7 @@ AtEOSubXact_CleanupStorage(GtrStorageEntry *storage_entry, bool isCommit,
 			storage_entry->created_subid = parentSubid;
 		else
 		{
-			gtr_storage_dropped(storage_entry->relid,
+			gtr_storage_dropped(storage_entry->owner.relid,
 								storage_entry->rlocator);
 			return;
 		}
@@ -612,10 +683,18 @@ gtr_clear_has_data(GtrEntry *gtr_entry)
  *
  *	Backend exit callback to remove all records of this backend's data in
  *	global temporary relations from the shared usage hash table.
+ *
+ *	As with gtr_delete_all_storage_on_exit(), we must abort any transaction
+ *	first.  Otherwise, the transaction would be aborted after this has removed
+ *	our usage records, and its cleanup might add some of them back again, which
+ *	would then never be removed.
  */
 static void
 gtr_remove_all_usage_on_exit(int code, Datum arg)
 {
+	/* Get out of any transaction */
+	AbortOutOfAnyTransaction();
+
 	if (gtr_entries != NULL)
 	{
 		HASH_SEQ_STATUS status;
@@ -1251,7 +1330,9 @@ TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 		 * Otherwise, it has no subtransaction, as if it had been created in
 		 * an earlier transaction, and there's no need for eoxact cleanup.
 		 */
-		storage_entry->relid = relid;
+		storage_entry->owner.relid = relid;
+		storage_entry->owner.subid = InvalidSubTransactionId;
+		storage_entry->owner.prev = NULL;
 		storage_entry->is_nonempty = false;
 		storage_entry->created_subid = transactional ?
 			GetCurrentSubTransactionId() : InvalidSubTransactionId;
@@ -1309,7 +1390,7 @@ SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 	storage_entry->is_nonempty = is_nonempty;
 
 	/* Update the "has data" state of the relation using this storage */
-	gtr_entry = FIND_GTR_ENTRY(storage_entry->relid);
+	gtr_entry = FIND_GTR_ENTRY(storage_entry->owner.relid);
 	if (gtr_entry != NULL)
 	{
 		gtr_update_has_data(gtr_entry);
@@ -1351,11 +1432,67 @@ ReassignGlobalTempRelationStorage(RelFileLocator rlocator, Oid newRelid)
 	/* It must have been created in this transaction */
 	Assert(storage_entry->created_subid != InvalidSubTransactionId);
 
-	storage_entry->relid = newRelid;
+	storage_entry->owner.relid = newRelid;
+}
+
+/*
+ * TransferGlobalTempRelationStorage
+ *
+ *	Transfer storage that was scheduled for deletion to a new relation.  This
+ *	is needed when ALTER TABLE drops and recreates an index, but the new index
+ *	reuses the storage of the old one, rather than being rebuilt.  The storage
+ *	is no longer to be deleted, and must be recorded as belonging to the new
+ *	index, otherwise it would be forgotten on commit, and the new index would
+ *	be reinitialized as an empty index, when it is next opened.
+ *
+ *	The storage may have existed before the current transaction, so this is
+ *	transactional --- on rollback, it reverts to the original relation.
+ *
+ *	The caller is responsible for canceling the pending deletion of the
+ *	physical storage (see RelationPreserveStorage()).
+ */
+void
+TransferGlobalTempRelationStorage(RelFileLocator rlocator, Oid newRelid)
+{
+	SubTransactionId mySubid = GetCurrentSubTransactionId();
+	GtrStorageEntry *storage_entry;
+
+	/* Must already be tracking the storage */
+	storage_entry = FIND_STORAGE_ENTRY(rlocator);
+	if (storage_entry == NULL)
+		elog(ERROR, "could not find global temporary relation storage {spcOid: %u, dbOid: %u, relNumber: %u}",
+			 rlocator.spcOid, rlocator.dbOid, rlocator.relNumber);
+
+	/* Its previous owner must have been dropped by the current command */
+	Assert(storage_entry->dropped_subid == mySubid);
+
+	/* Save the previous owner, if not already done in this subtransaction */
+	if (storage_entry->owner.subid != mySubid)
+	{
+		GtrStorageOwner *prev;
+
+		prev = MemoryContextAlloc(TopTransactionContext,
+								  sizeof(GtrStorageOwner));
+		*prev = storage_entry->owner;
+
+		storage_entry->owner.subid = mySubid;
+		storage_entry->owner.prev = prev;
+	}
+	storage_entry->owner.relid = newRelid;
+
+	/* It's no longer going to be deleted */
+	storage_entry->dropped_subid = InvalidSubTransactionId;
+
+	/* Flag the storage for eoxact cleanup */
+	EOXactStorageListAdd(rlocator);
 }
 
 static bool gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator);
+static void gtr_forget_stale_storage(Relation relation);
+static GtrStorageEntry *gtr_find_heap_storage(Oid heapId);
 static bool gtr_heap_has_data(Oid heapId);
+static void gtr_tie_index_to_heap_storage(Relation indexRelation,
+										  bool new_entry);
 static bool gtr_any_leaf_index_invalid(Oid indexId);
 static bool gtr_stats_are_valid(GtrEntry *gtr_entry, TupleDesc tupdesc);
 static bool gtr_delete_column_statistics(List *relids);
@@ -1386,6 +1523,8 @@ InitGlobalTempRelation(Relation relation)
 	GtrEntry   *gtr_entry;
 	GtrStorageEntry *storage_entry;
 	bool		transactional;
+	bool		new_entry;
+	bool		new_index_storage = false;
 
 	/*
 	 * Cannot create storage during parallel operation.  Checks in the planner
@@ -1410,8 +1549,12 @@ InitGlobalTempRelation(Relation relation)
 	 * its storage), its reinitialization is transactional, so that it is
 	 * undone if the operation that removed its storage is.
 	 */
+	new_entry = (FIND_GTR_ENTRY(relation->rd_id) == NULL);
 	transactional = !(relation->rd_rel->relkind == RELKIND_SEQUENCE &&
-					  FIND_GTR_ENTRY(relation->rd_id) == NULL);
+					  new_entry);
+
+	/* Delete any storage left behind by a relation that no longer exists */
+	gtr_forget_stale_storage(relation);
 
 	/*
 	 * Create storage for the relation, if it has none.  Relations created in
@@ -1438,16 +1581,16 @@ InitGlobalTempRelation(Relation relation)
 		 * relation, which is no longer using it.  That's OK, provided that
 		 * the storage isn't about to be dropped.
 		 */
-		if (storage_entry->relid != relation->rd_id &&
+		if (storage_entry->owner.relid != relation->rd_id &&
 			(storage_entry->dropped_subid != InvalidSubTransactionId ||
-			 gtr_relation_uses_storage(storage_entry->relid,
+			 gtr_relation_uses_storage(storage_entry->owner.relid,
 									   relation->rd_locator)))
 			ereport(ERROR,
 					errcode(ERRCODE_OBJECT_IN_USE),
 					errmsg("could not initialize global temporary relation \"%s\"",
 						   RelationGetRelationName(relation)),
 					errdetail("Its storage is already in use by relation with OID %u in this session.",
-							  storage_entry->relid),
+							  storage_entry->owner.relid),
 					errhint("Run DISCARD TEMP, or start a new session, and try again."));
 	}
 	else
@@ -1505,9 +1648,17 @@ InitGlobalTempRelation(Relation relation)
 		if (relation->rd_rel->relkind == RELKIND_INDEX)
 		{
 			relation->rd_indam->ambuildempty(relation, MAIN_FORKNUM);
+			new_index_storage = true;
 
 			if (gtr_heap_has_data(relation->rd_index->indrelid))
 			{
+				/*
+				 * This can only be an index that we haven't seen before,
+				 * since otherwise its storage would last for as long as the
+				 * table's (see gtr_tie_index_to_heap_storage()).
+				 */
+				Assert(new_entry);
+
 				relation->rd_index->indisvalid = false;
 				relation->rd_index->indisready = false;
 
@@ -1558,6 +1709,14 @@ InitGlobalTempRelation(Relation relation)
 
 	/* Track our use of the relation, if we haven't already done so */
 	RegisterGlobalTempRelation(relation, transactional);
+
+	/*
+	 * If we created storage for an index, make it last for as long as the
+	 * table's storage.  This is done last, so that everything done above is
+	 * rolled back, if there is an error part way through.
+	 */
+	if (new_index_storage)
+		gtr_tie_index_to_heap_storage(relation, new_entry);
 
 	/*
 	 * Recheck the validity of this session's column statistics for the
@@ -1613,6 +1772,77 @@ gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator)
 }
 
 /*
+ * gtr_forget_stale_storage
+ *
+ *	If the storage that a relation is about to use was created by this session
+ *	for a relation that has since been dropped by another session, delete it.
+ *	Does nothing if there is no such storage.
+ *
+ *	This happens if another session's ALTER TABLE recreated an index, giving
+ *	the new index the same relfilenode as the old one.  Normally,
+ *	ProcessInvalidatedGlobalTempRelations() will already have deleted the old
+ *	index's storage, but we get here first if we were waiting for a lock on
+ *	the table when the other session committed.
+ *
+ *	As there, this is done non-transactionally, since the old relation was
+ *	dropped by a committed transaction.  The old relation's GtrEntry is left
+ *	for ProcessInvalidatedGlobalTempRelations() to deal with.
+ */
+static void
+gtr_forget_stale_storage(Relation relation)
+{
+	RelFileLocator rlocator = relation->rd_locator;
+	GtrStorageEntry *storage_entry = FIND_STORAGE_ENTRY(rlocator);
+	GtrEntry   *owner_entry;
+	SMgrRelation srel;
+
+	if (storage_entry == NULL ||
+		storage_entry->owner.relid == RelationGetRelid(relation) ||
+		storage_entry->dropped_subid != InvalidSubTransactionId)
+		return;
+
+	/* Ignore relations dropped by us, since that might be rolled back */
+	owner_entry = FIND_GTR_ENTRY(storage_entry->owner.relid);
+	if (owner_entry == NULL ||
+		owner_entry->dropped_subid != InvalidSubTransactionId ||
+		SearchSysCacheExists1(RELOID,
+							  ObjectIdGetDatum(storage_entry->owner.relid)))
+		return;
+
+	srel = smgropen(rlocator, relation->rd_backend);
+	smgrdounlinkall(&srel, 1, false);
+	smgrclose(srel);
+
+	/* If it was created in this transaction, there's nothing left to undo */
+	RelationPreserveStorage(rlocator, false);
+
+	(void) hash_search(gtr_storage, &rlocator, HASH_REMOVE, NULL);
+}
+
+/*
+ * gtr_find_heap_storage
+ *
+ *	Find the storage entry for a global temporary table's current storage in
+ *	this session, without opening the table.  Returns NULL if the table has no
+ *	storage, because it hasn't been initialized in this session.
+ */
+static GtrStorageEntry *
+gtr_find_heap_storage(Oid heapId)
+{
+	GtrEntry   *heap_entry = FIND_GTR_ENTRY(heapId);
+	RelFileLocator rlocator;
+
+	if (heap_entry == NULL ||
+		heap_entry->dropped_subid != InvalidSubTransactionId ||
+		!RELKIND_HAS_STORAGE(heap_entry->relkind))
+		return NULL;
+
+	gtr_entry_get_locator(heap_entry, &rlocator);
+
+	return FIND_STORAGE_ENTRY(rlocator);
+}
+
+/*
  * gtr_heap_has_data
  *
  *	Test whether a global temporary table currently has non-empty storage in
@@ -1622,11 +1852,70 @@ gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator)
 static bool
 gtr_heap_has_data(Oid heapId)
 {
-	GtrEntry   *heap_entry = FIND_GTR_ENTRY(heapId);
+	GtrStorageEntry *heap_storage = gtr_find_heap_storage(heapId);
 
-	return (heap_entry != NULL &&
-			heap_entry->dropped_subid == InvalidSubTransactionId &&
-			gtr_storage_has_data(heap_entry));
+	return (heap_storage != NULL && heap_storage->is_nonempty);
+}
+
+/*
+ * gtr_tie_index_to_heap_storage
+ *
+ *	Having just initialized an index, make its new storage last for as long as
+ *	its table's current storage.
+ *
+ *	If the table was initialized before the index, in an outer subtransaction
+ *	or an earlier transaction, then its storage will survive a rollback of the
+ *	current (sub)transaction.  If the index's storage did not survive too, the
+ *	index would have to be reinitialized the next time it was opened, by which
+ *	time the table might not be empty, even though it was when the index was
+ *	first initialized (at the very least, it might contain dead tuples from
+ *	the rolled-back (sub)transaction).  The index would then be marked as
+ *	invalid, and it would no longer enforce uniqueness.
+ *
+ *	So we make it look as though the index was initialized at the same time as
+ *	the table's storage was created.  That's OK, because the index matches the
+ *	table's storage: either the table was empty, in which case the index is
+ *	valid, and any entries later added to it by a (sub)transaction that rolls
+ *	back are harmless, as they would be for any other index, or the table was
+ *	not empty, in which case the index is invalid until it is rebuilt.
+ *
+ *	If the table has not been initialized yet, there is nothing to do, since
+ *	then its storage cannot outlive the index's.
+ */
+static void
+gtr_tie_index_to_heap_storage(Relation indexRelation, bool new_entry)
+{
+	GtrStorageEntry *heap_storage;
+	GtrStorageEntry *index_storage;
+	SubTransactionId subid;
+
+	heap_storage = gtr_find_heap_storage(indexRelation->rd_index->indrelid);
+	if (heap_storage == NULL)
+		return;
+
+	index_storage = FIND_STORAGE_ENTRY(indexRelation->rd_locator);
+	Assert(index_storage != NULL);
+
+	/* Update the physical storage's pending deletion, and our record of it */
+	RelationMatchStorageLifetime(indexRelation->rd_locator,
+								 heap_storage->rlocator);
+	subid = heap_storage->created_subid;
+	index_storage->created_subid = subid;
+
+	/*
+	 * If the index is new to us, its entry must last for as long as its
+	 * storage.  Otherwise, leave the entry alone, since it already existed
+	 * when the table's storage was created (e.g., by reopening the table
+	 * after a DISCARD).
+	 */
+	if (new_entry)
+	{
+		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(RelationGetRelid(indexRelation));
+
+		Assert(gtr_entry != NULL && gtr_entry->history.prev == NULL);
+		gtr_entry->created_subid = subid;
+		gtr_entry->history.subid = subid;
+	}
 }
 
 /*
@@ -1994,7 +2283,7 @@ ProcessInvalidatedGlobalTempRelations(void)
 			hash_seq_init(&status, gtr_storage);
 			while ((storage_entry = hash_seq_search(&status)) != NULL)
 			{
-				if (list_member_oid(gtrs_dropped, storage_entry->relid))
+				if (list_member_oid(gtrs_dropped, storage_entry->owner.relid))
 				{
 					SMgrRelation srel;
 

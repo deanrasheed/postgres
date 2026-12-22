@@ -1034,6 +1034,16 @@ index_create(Relation heapRelation,
 	Assert(indexRelationId == RelationGetRelid(indexRelation));
 
 	/*
+	 * If this global temporary index is reusing the storage of an index that
+	 * ALTER TABLE just dropped, take ownership of that storage.  (Our caller
+	 * will cancel its pending deletion.)
+	 */
+	if (RelationIsGlobalTemp(indexRelation) &&
+		relkind == RELKIND_INDEX && !create_storage)
+		TransferGlobalTempRelationStorage(indexRelation->rd_locator,
+										  indexRelationId);
+
+	/*
 	 * Obtain exclusive lock on it.  Although no other transactions can see it
 	 * until we commit, this prevents deadlock-risk complaints from lock
 	 * manager in cases such as CLUSTER.

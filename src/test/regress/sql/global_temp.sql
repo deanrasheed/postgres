@@ -261,6 +261,104 @@ SELECT * FROM gtt_state('gtt1');
 SELECT * FROM gtt1;
 DROP TABLE gtt1;
 
+--
+-- An index first opened after its table lasts for as long as the table's
+-- storage.  If the index was instead reinitialized after a rollback, it would
+-- be marked as invalid, since the table is no longer empty (it contains dead
+-- tuples), and uniqueness would not be enforced.
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text STORAGE EXTERNAL);
+CREATE GLOBAL TEMP TABLE gtt2 (a int REFERENCES gtt1);
+
+-- Table opened in an earlier transaction, index opened in a transaction that
+-- rolls back
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT pg_relation_size('gtt1'); -- opens the table, but not the index
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+BEGIN;
+INSERT INTO gtt1 VALUES (1, repeat('x', 10000));
+ROLLBACK;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+SELECT * FROM pg_global_temp_index_info('gtt1_pkey');
+INSERT INTO gtt1 VALUES (1, repeat('y', 10000));
+INSERT INTO gtt1 VALUES (1, 'z'); -- fail
+INSERT INTO gtt1 VALUES (1, 'z') ON CONFLICT (a) DO NOTHING;
+INSERT INTO gtt2 VALUES (1);
+SELECT a, length(b), left(b, 1) FROM gtt1;
+
+-- Likewise for an exception block
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+CREATE FUNCTION gtt1_insert(x int) RETURNS text LANGUAGE plpgsql AS
+$$
+DECLARE
+  r gtt1%ROWTYPE;
+BEGIN
+  r.a := x;
+  INSERT INTO gtt1 SELECT r.*;
+  IF x < 0 THEN
+    RAISE EXCEPTION 'negative';
+  END IF;
+  RETURN 'inserted';
+EXCEPTION WHEN raise_exception OR unique_violation THEN
+  RETURN SQLERRM;
+END
+$$;
+SELECT gtt1_insert(-1);
+SELECT gtt1_insert(1);
+SELECT gtt1_insert(1);
+SELECT gtt1_insert(-1);
+SELECT gtt1_insert(-1);
+SELECT * FROM gtt1;
+DROP FUNCTION gtt1_insert;
+
+-- Table opened in an outer (sub)transaction
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+BEGIN;
+SAVEPOINT sp1;
+SELECT pg_relation_size('gtt1');
+SAVEPOINT sp2;
+SAVEPOINT sp3;
+INSERT INTO gtt1 VALUES (1);
+RELEASE sp3;
+ROLLBACK TO sp2;
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+SELECT * FROM pg_global_temp_index_info('gtt1_pkey');
+INSERT INTO gtt1 VALUES (1);
+SAVEPOINT sp3;
+INSERT INTO gtt1 VALUES (1); -- fail
+ROLLBACK TO sp1; -- undoes initialization of both the table and the index
+SELECT * FROM gtt_state('gtt1', 'gtt1_pkey');
+INSERT INTO gtt1 VALUES (1);
+COMMIT;
+INSERT INTO gtt1 VALUES (1); -- fail
+SELECT * FROM gtt1;
+
+-- Table reopened after DISCARD in the same transaction
+BEGIN;
+DISCARD GLOBAL TEMP;
+SELECT pg_relation_size('gtt1');
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (2);
+ROLLBACK TO sp;
+SELECT * FROM pg_global_temp_index_info('gtt1_pkey');
+INSERT INTO gtt1 VALUES (2);
+SAVEPOINT sp;
+INSERT INTO gtt1 VALUES (2); -- fail
+ROLLBACK TO sp;
+SET LOCAL enable_seqscan = off;
+SET LOCAL enable_bitmapscan = off;
+SELECT * FROM gtt1 WHERE a = 2;
+ROLLBACK;
+INSERT INTO gtt1 VALUES (1); -- fail
+SELECT * FROM gtt1;
+DROP TABLE gtt2, gtt1;
+
 -- Using many global temporary tables in one transaction or subtransaction
 -- (more than the end-of-transaction lists can hold)
 DO $$
@@ -885,6 +983,98 @@ SELECT * FROM gtt_state('gtt2');
 ALTER TABLE gtt2 SET LOGGED; -- fail
 ALTER TABLE gtt2 SET UNLOGGED; -- fail
 DROP TABLE gtt2;
+
+-- Changing a column's type without rewriting the table recreates its indexes,
+-- reusing their existing storage
+CREATE FUNCTION gtt1_check(OUT heap_rows bigint, OUT pkey_rows bigint,
+                           OUT b_idx_rows bigint, OUT pkey_ok bool,
+                           OUT b_idx_ok bool)
+LANGUAGE plpgsql SET enable_bitmapscan = off AS
+$$
+BEGIN
+  SET LOCAL enable_seqscan = on;
+  SET LOCAL enable_indexscan = off;
+  SET LOCAL enable_indexonlyscan = off;
+  EXECUTE 'SELECT count(*) FROM gtt1' INTO heap_rows;
+  SET LOCAL enable_seqscan = off;
+  SET LOCAL enable_indexscan = on;
+  EXECUTE $q$SELECT count(*) FROM gtt1 WHERE a > ''$q$ INTO pkey_rows;
+  EXECUTE $q$SELECT count(*) FROM gtt1 WHERE b > ''$q$ INTO b_idx_rows;
+  SELECT indisvalid AND indisready INTO pkey_ok
+    FROM pg_global_temp_index_info('gtt1_pkey');
+  SELECT indisvalid AND indisready INTO b_idx_ok
+    FROM pg_global_temp_index_info('gtt1_b_idx');
+END
+$$;
+CREATE GLOBAL TEMP TABLE gtt1 (a varchar(10) PRIMARY KEY, b varchar(10));
+CREATE INDEX gtt1_b_idx ON gtt1 (b);
+INSERT INTO gtt1 SELECT x, x FROM generate_series(1, 1000) x;
+SELECT pg_relation_filepath('gtt1_pkey') AS pkey_path,
+       pg_relation_filepath('gtt1_b_idx') AS b_idx_path \gset
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(20),
+                 ALTER COLUMN b TYPE varchar(20);
+SELECT pg_relation_filepath('gtt1_pkey') = :'pkey_path' AS pkey_reused,
+       pg_relation_filepath('gtt1_b_idx') = :'b_idx_path' AS b_idx_reused;
+SELECT * FROM gtt1_check();
+INSERT INTO gtt1 VALUES ('5'); -- fail
+
+-- Rolled back, on its own, and after using the new indexes
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(30);
+ROLLBACK;
+SELECT * FROM gtt1_check();
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(30);
+INSERT INTO gtt1 VALUES ('1001', '1001');
+SELECT * FROM gtt1_check();
+ROLLBACK;
+SELECT * FROM gtt1_check();
+INSERT INTO gtt1 VALUES ('5'); -- fail
+
+-- Repeatedly, in nested subtransactions
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(30);
+SAVEPOINT sp1;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(40);
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+SAVEPOINT sp2;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(60);
+INSERT INTO gtt1 VALUES ('1001', '1001');
+SELECT * FROM gtt1_check();
+RELEASE sp2;
+SELECT * FROM gtt1_check();
+ROLLBACK TO sp1;
+SELECT * FROM gtt1_check();
+SAVEPOINT sp2;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(40);
+INSERT INTO gtt1 VALUES ('1002', '1002');
+RELEASE sp2;
+COMMIT;
+SELECT * FROM gtt1_check();
+INSERT INTO gtt1 VALUES ('5'); -- fail
+
+-- Reusing an index that was itself rebuilt in the same transaction
+BEGIN;
+REINDEX TABLE gtt1;
+SAVEPOINT sp1;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+SELECT * FROM gtt1_check();
+ROLLBACK TO sp1;
+SELECT * FROM gtt1_check();
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+SELECT * FROM gtt1_check();
+ROLLBACK;
+SELECT * FROM gtt1_check();
+
+-- Dropping the table afterwards
+BEGIN;
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+DROP TABLE gtt1;
+ROLLBACK;
+SELECT * FROM gtt1_check();
+ALTER TABLE gtt1 ALTER COLUMN a TYPE varchar(50);
+DROP TABLE gtt1;
+DROP FUNCTION gtt1_check;
 
 -- Commands that rewrite the table are allowed if no other session has data
 -- in it (see global-temp-rewrite.spec).  They give the table, its indexes,

@@ -86,6 +86,8 @@ extern void SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 												 bool is_nonempty);
 extern void ReassignGlobalTempRelationStorage(RelFileLocator rlocator,
 											  Oid newRelid);
+extern void TransferGlobalTempRelationStorage(RelFileLocator rlocator,
+											  Oid newRelid);
 extern void InitGlobalTempRelation(Relation relation);
 extern void RegisterGlobalTempRelation(Relation relation, bool transactional);
 extern void ForgetGlobalTempRelation(Oid relid);

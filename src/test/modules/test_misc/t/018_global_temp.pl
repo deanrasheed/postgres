@@ -86,6 +86,40 @@ wait_for_no_other_backends();
 ok(!-e $paths[0] && !-e $paths[1], 'files removed at session termination');
 ok(can_add_constraint(), 'constraint allowed after session termination');
 
+# The same, but with the session in the middle of a transaction (or
+# subtransaction), which must be aborted before the session's records of the
+# relations it was using are removed.  Try this both with data from an earlier
+# transaction that has been modified, and with data only from the current
+# transaction.
+foreach my $terminate (0, 1)
+{
+	foreach my $sql (
+		'BEGIN; DELETE FROM gtt; INSERT INTO gtt VALUES (1);',
+		'BEGIN; DISCARD GLOBAL TEMP; SAVEPOINT s; INSERT INTO gtt VALUES (1);',
+		'BEGIN; REINDEX TABLE gtt;',
+		'BEGIN; SAVEPOINT s; DROP TABLE gtt;')
+	{
+		my $how = $terminate ? 'termination' : 'exit';
+
+		($session, $pid, @paths) = start_session_with_data();
+		$session->query_safe($sql);
+		$node->safe_psql('postgres', "SELECT pg_terminate_backend($pid);")
+		  if $terminate;
+		$session->quit;
+		wait_for_no_other_backends();
+		ok(!-e $paths[0] && !-e $paths[1],
+			"files removed at session $how after: $sql");
+		ok(can_add_constraint(),
+			"constraint allowed after session $how after: $sql");
+	}
+}
+$session = $node->background_psql('postgres');
+$session->query_safe('BEGIN; INSERT INTO gtt VALUES (1);');
+$session->quit;
+wait_for_no_other_backends();
+ok(can_add_constraint(),
+	'constraint allowed after session exit in its first transaction');
+
 # Session crash, which makes the postmaster reinitialize shared memory and
 # remove temporary files.
 ($session, $pid, @paths) = start_session_with_data();

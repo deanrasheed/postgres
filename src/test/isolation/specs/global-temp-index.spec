@@ -13,6 +13,7 @@ setup
   CREATE GLOBAL TEMP TABLE gtt_part1 PARTITION OF gtt_parted FOR VALUES IN (1);
   CREATE GLOBAL TEMP TABLE gtt_part2 PARTITION OF gtt_parted FOR VALUES IN (2);
   CREATE GLOBAL TEMP TABLE gtt_part3 (a int, b text);
+  CREATE GLOBAL TEMP TABLE gtt_reuse (a varchar(10) PRIMARY KEY);
 
   -- Index state in pg_index and in this session, and the number of rows
   -- found by an index scan using it (NULL if it can't be used)
@@ -32,7 +33,7 @@ setup
 teardown
 {
   DROP FUNCTION idx_state(regclass);
-  DROP TABLE gtt, gtt_parted, gtt_part3;
+  DROP TABLE gtt, gtt_parted, gtt_part3, gtt_reuse;
 }
 
 session s1
@@ -40,6 +41,7 @@ setup { SET enable_seqscan = off; SET enable_bitmapscan = off; }
 step ins1 { INSERT INTO gtt SELECT x, 's1 row ' || x FROM generate_series(1, 10) x; }
 step idx1 { CREATE INDEX gtt_b_idx ON gtt (b); }
 step uidx1 { CREATE UNIQUE INDEX gtt_a_uidx ON gtt (a); }
+step pk1 { ALTER TABLE gtt ADD CONSTRAINT gtt_pkey PRIMARY KEY (a); }
 step dropidx1 { DROP INDEX gtt_b_idx; }
 step sel1 { SELECT * FROM gtt WHERE b = 's1 row 5'; }
 step state1 { SELECT * FROM idx_state('gtt_b_idx'); }
@@ -61,6 +63,9 @@ step pstate1
   UNION ALL
   SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
 }
+step b1 { BEGIN; }
+step c1 { COMMIT; }
+step altype1 { ALTER TABLE gtt_reuse ALTER COLUMN a TYPE varchar(20); }
 
 session s2
 setup { SET enable_seqscan = off; SET enable_bitmapscan = off; }
@@ -70,6 +75,12 @@ step ins2 { INSERT INTO gtt SELECT x, 's2 row ' || x FROM generate_series(1, 10)
 step ins2more { INSERT INTO gtt VALUES (11, 's2 row 11'); }
 step ins2dup { INSERT INTO gtt VALUES (1, 's2 dup'); }
 step deldup2 { DELETE FROM gtt WHERE b = 's2 dup'; }
+step r2 { ROLLBACK; }
+step open2 { SELECT count(*) FROM gtt; }
+step pkstate2 { SELECT * FROM idx_state('gtt_pkey'); }
+step ropen2 { SELECT count(*) FROM gtt_reuse; }
+step rins2 { INSERT INTO gtt_reuse VALUES ('x'); }
+step rsel2 { SELECT * FROM gtt_reuse WHERE a = 'x'; }
 step state2 { SELECT * FROM idx_state('gtt_b_idx'); }
 step ustate2 { SELECT * FROM idx_state('gtt_a_uidx'); }
 step plan2 { EXPLAIN (COSTS OFF) SELECT * FROM gtt WHERE b = 's2 row 5'; }
@@ -183,3 +194,18 @@ permutation ins2 idx1 state2 trunc2 state2 ins2more plan2 sel2
 # REPACK in s2 rebuilds all its indexes, so the index becomes valid in s2.
 # CLUSTER cannot use the index while it is invalid in s2.
 permutation ins2 idx1 clus2 repack2 state2 plan2 sel2 clus2 state2
+
+# s2 has opened the table, but has no data, when s1 adds a primary key, and s2
+# then first uses the index in a transaction that rolls back: the index
+# remains valid in s2, and uniqueness is enforced, even though s2's copy of
+# the table is no longer empty (it contains dead tuples)
+permutation open2 pk1 b2 ins2 r2 pkstate2 ins2 ins2dup
+
+# As above, but s2 does have data when s1 creates the index, and s2 first uses
+# the index in a transaction that discards and then restores that data: the
+# index must be invalid in s2
+permutation ins2 idx1 b2 disc2 ins2more state2 r2 state2 sel2
+
+# s1 changes a column's type without a rewrite, recreating the index, while s2
+# has opened the table, but has no data in it, and is waiting to insert
+permutation ropen2 b1 altype1 rins2 c1 rsel2 rins2

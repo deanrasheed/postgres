@@ -295,6 +295,41 @@ RelationPreserveStorage(RelFileLocator rlocator, bool atCommit)
 }
 
 /*
+ * RelationMatchStorageLifetime
+ *		Make newly-created storage last as long as some other storage does.
+ *
+ * On return, "rlocator" will be deleted at (sub)transaction abort if and only
+ * if "other" will be, as though both had been created at the same time.  This
+ * is used for global temporary indexes, whose storage must not be deleted
+ * unless their table's storage is.
+ */
+void
+RelationMatchStorageLifetime(RelFileLocator rlocator, RelFileLocator other)
+{
+	PendingRelDelete *mine = NULL;
+	PendingRelDelete *others = NULL;
+
+	for (PendingRelDelete *pending = pendingDeletes; pending != NULL;
+		 pending = pending->next)
+	{
+		if (pending->atCommit)
+			continue;
+		if (mine == NULL && RelFileLocatorEquals(rlocator, pending->rlocator))
+			mine = pending;
+		else if (others == NULL && RelFileLocatorEquals(other, pending->rlocator))
+			others = pending;
+	}
+
+	if (mine == NULL)
+		elog(ERROR, "storage was not created in the current transaction");
+
+	if (others != NULL)
+		mine->nestLevel = others->nestLevel;
+	else
+		RelationPreserveStorage(rlocator, false);
+}
+
+/*
  * RelationTruncate
  *		Physically truncate a relation to the specified number of blocks.
  *
