@@ -598,6 +598,7 @@ static ObjectAddress ATAddForeignKeyConstraint(List **wqueue, AlteredTableInfo *
 static int	validateFkOnDeleteSetColumns(int numfks, const int16 *fkattnums,
 										 int numfksetcols, int16 *fksetcolsattnums,
 										 List *fksetcols);
+static void check_fk_on_commit_actions(Relation rel, Relation pkrel);
 static ObjectAddress addFkConstraint(addFkConstraintSides fkside,
 									 char *constraintname,
 									 Constraint *fkconstraint, Relation rel,
@@ -11853,6 +11854,59 @@ validateFkOnDeleteSetColumns(int numfks, const int16 *fkattnums,
 }
 
 /*
+ * check_fk_on_commit_actions
+ *		Check that the ON COMMIT actions of a pair of global temporary tables
+ *		allow one to have a foreign key referencing the other.
+ *
+ * If the referenced table is ON COMMIT DELETE ROWS, the referencing table must
+ * be too, otherwise it would be left with dangling references.
+ *
+ * A partitioned table has no rows of its own, and its ON COMMIT action doesn't
+ * apply to its partitions, so what matters is the actions of the leaf
+ * partitions on each side.  This is called for every pair of tables for which
+ * a pg_constraint entry is made, which includes the case where a new partition
+ * is being added to either side.  The caller holds a lock on each table, which
+ * prevents partitions from being added to or removed from it.  We don't need
+ * to lock the partitions here, since a table's ON COMMIT action never changes,
+ * and if they are partitioned too, they will be locked and checked in turn.
+ */
+static void
+check_fk_on_commit_actions(Relation rel, Relation pkrel)
+{
+	Oid			pk_delete_relid = InvalidOid;
+
+	/* Does the referenced table delete any rows on commit? */
+	foreach_oid(relid, find_all_inheritors(RelationGetRelid(pkrel), NoLock, NULL))
+	{
+		if (get_rel_oncommit(relid) == RELONCOMMIT_DELETE_ROWS &&
+			get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		{
+			pk_delete_relid = relid;
+			break;
+		}
+	}
+	if (!OidIsValid(pk_delete_relid))
+		return;
+
+	/* If so, the referencing table must delete all its rows */
+	foreach_oid(relid, find_all_inheritors(RelationGetRelid(rel), NoLock, NULL))
+	{
+		char		oncommit = get_rel_oncommit(relid);
+
+		/* Ignore partitioned tables, and any that no longer exist */
+		if (oncommit == RELONCOMMIT_DELETE_ROWS || oncommit == '\0' ||
+			get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+			continue;
+
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("unsupported ON COMMIT and foreign key combination"),
+				errdetail("Referenced table \"%s\" is defined with ON COMMIT DELETE ROWS, but referencing table \"%s\" is not.",
+						  get_rel_name(pk_delete_relid), get_rel_name(relid)));
+	}
+}
+
+/*
  * addFkConstraint
  *		Install pg_constraint entries to implement a foreign key constraint.
  *		Caller must separately invoke addFkRecurseReferenced and
@@ -11907,6 +11961,13 @@ addFkConstraint(addFkConstraintSides fkside,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
 				 errmsg("referenced relation \"%s\" is not a table",
 						RelationGetRelationName(pkrel))));
+
+	/*
+	 * Likewise, check the ON COMMIT actions of global temporary tables at
+	 * each level.
+	 */
+	if (RelationIsGlobalTemp(rel))
+		check_fk_on_commit_actions(rel, pkrel);
 
 	/*
 	 * Caller supplies us with a constraint name; however, it may be used in

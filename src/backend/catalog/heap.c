@@ -4185,6 +4185,15 @@ heap_truncate_check_FKs(List *relations, bool tempTables)
 	{
 		Relation	rel = lfirst(cell);
 
+		/*
+		 * Unsupported combinations of ON COMMIT and foreign keys on global
+		 * temporary tables are rejected when the foreign key is created (see
+		 * check_fk_on_commit_actions()), so there is no need to check them
+		 * when truncating ON COMMIT DELETE ROWS tables.
+		 */
+		if (tempTables && RelationIsGlobalTemp(rel))
+			continue;
+
 		if (rel->rd_rel->relhastriggers ||
 			rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 			oids = lappend_oid(oids, RelationGetRelid(rel));
@@ -4221,16 +4230,6 @@ heap_truncate_check_FKs(List *relations, bool tempTables)
 		foreach(cell2, dependents)
 		{
 			Oid			relid2 = lfirst_oid(cell2);
-
-			/*
-			 * When truncating ON COMMIT DELETE ROWS tables, a dependent table
-			 * that is also ON COMMIT DELETE ROWS is OK, even if it's not in
-			 * the list.  A global temporary table is only in the list if this
-			 * session has data in it.
-			 */
-			if (tempTables &&
-				get_rel_oncommit(relid2) == RELONCOMMIT_DELETE_ROWS)
-				continue;
 
 			if (!list_member_oid(oids, relid2))
 			{

@@ -1134,22 +1134,35 @@ SELECT * FROM gtt_fk;
 (0 rows)
 
 DROP TABLE gtt_fk;
--- Fails, regardless of whether the referencing table has been used
-CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT PRESERVE ROWS;
-INSERT INTO gtt_pk VALUES (1); -- fail
+-- Not allowed if only the referenced table is ON COMMIT DELETE ROWS
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk); -- fail
 ERROR:  unsupported ON COMMIT and foreign key combination
-DETAIL:  Table "gtt_fk" references "gtt_pk", but they do not have the same ON COMMIT setting.
-DISCARD GLOBAL TEMP;
-INSERT INTO gtt_pk VALUES (1); -- fail
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT PRESERVE ROWS; -- fail
 ERROR:  unsupported ON COMMIT and foreign key combination
-DETAIL:  Table "gtt_fk" references "gtt_pk", but they do not have the same ON COMMIT setting.
-DROP TABLE gtt_fk;
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk (a int);
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk NOT VALID; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk" is not.
+DROP TABLE gtt_fk, gtt_pk;
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b int REFERENCES gtt1) ON COMMIT DELETE ROWS;
+INSERT INTO gtt1 VALUES (1, 1);
+SELECT * FROM gtt1;
+ a | b 
+---+---
+(0 rows)
+
+DROP TABLE gtt1;
 -- OK for only the referencing table to be ON COMMIT DELETE ROWS
-CREATE GLOBAL TEMP TABLE gtt_pk2 (a int PRIMARY KEY);
-CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk2) ON COMMIT DELETE ROWS;
-INSERT INTO gtt_pk2 VALUES (1);
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY);
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT DELETE ROWS;
+INSERT INTO gtt_pk VALUES (1);
 INSERT INTO gtt_fk VALUES (1);
-SELECT * FROM gtt_pk2;
+SELECT * FROM gtt_pk;
  a 
 ---
  1
@@ -1160,7 +1173,82 @@ SELECT * FROM gtt_fk;
 ---
 (0 rows)
 
-DROP TABLE gtt_fk, gtt_pk, gtt_pk2;
+DROP TABLE gtt_fk, gtt_pk;
+-- With partitioned tables, it is the partitions' settings that matter
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_pk1 PARTITION OF gtt_pk FOR VALUES IN (1) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk1 PARTITION OF gtt_fk FOR VALUES IN (1);
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk1" is not.
+DROP TABLE gtt_fk1;
+CREATE GLOBAL TEMP TABLE gtt_fk1 PARTITION OF gtt_fk FOR VALUES IN (1) ON COMMIT DELETE ROWS;
+ALTER TABLE gtt_fk ADD FOREIGN KEY (a) REFERENCES gtt_pk;
+INSERT INTO gtt_pk VALUES (1);
+BEGIN;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt_pk;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_fk;
+ a 
+---
+(0 rows)
+
+-- New partitions of the referencing table
+CREATE GLOBAL TEMP TABLE gtt_fk2 PARTITION OF gtt_fk FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk2 (a int);
+ALTER TABLE gtt_fk ATTACH PARTITION gtt_fk2 FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2" is not.
+DROP TABLE gtt_fk2;
+CREATE GLOBAL TEMP TABLE gtt_fk2 (a int) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk2_1 PARTITION OF gtt_fk2 FOR VALUES IN (2);
+ALTER TABLE gtt_fk ATTACH PARTITION gtt_fk2 FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2_1" is not.
+DROP TABLE gtt_fk2_1;
+ALTER TABLE gtt_fk ATTACH PARTITION gtt_fk2 FOR VALUES IN (2);
+CREATE GLOBAL TEMP TABLE gtt_fk2_1 PARTITION OF gtt_fk2 FOR VALUES IN (2); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk2_1" is not.
+CREATE GLOBAL TEMP TABLE gtt_fk2_1 PARTITION OF gtt_fk2 FOR VALUES IN (2) ON COMMIT DELETE ROWS;
+DROP TABLE gtt_fk, gtt_pk;
+-- New partitions of the referenced table
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt_fk1 PARTITION OF gtt_fk FOR VALUES IN (1);
+CREATE GLOBAL TEMP TABLE gtt_pk1 PARTITION OF gtt_pk FOR VALUES IN (1) ON COMMIT DELETE ROWS; -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk1" is not.
+CREATE GLOBAL TEMP TABLE gtt_pk1 (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+ALTER TABLE gtt_pk ATTACH PARTITION gtt_pk1 FOR VALUES IN (1); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Referenced table "gtt_pk1" is defined with ON COMMIT DELETE ROWS, but referencing table "gtt_fk1" is not.
+DROP TABLE gtt_pk1;
+CREATE GLOBAL TEMP TABLE gtt_pk1 PARTITION OF gtt_pk FOR VALUES IN (1);
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+(1 row)
+
+DROP TABLE gtt_fk, gtt_pk;
 --
 -- Two-phase commit is not allowed after using global temporary tables
 --
