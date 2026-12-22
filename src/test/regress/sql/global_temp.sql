@@ -2521,11 +2521,15 @@ SELECT count(*) FROM pg_statistic_ext_data
 ANALYZE pg_global_temp_statistic;
 SET ROLE regress_global_temp_user;
 
--- A new session has no statistics, until it analyzes the table
+-- A new session has no statistics, until it analyzes the table.  Using the
+-- table doesn't cause the global temporary catalogs to be initialized.
 \c
 SET search_path = global_temp_tests;
 SET ROLE regress_global_temp_user;
 INSERT INTO gtt1 SELECT x, x % 4, x % 4 FROM generate_series(1, 1000) x;
+SELECT count(*) FROM gtt1 WHERE b = 1 AND c = 1;
+SELECT count(*) FROM gtt1 x JOIN gtt1 y USING (a) GROUP BY x.b + 1 ORDER BY 1;
+SELECT count(*) FROM pg_global_temp_relations() WHERE oid < 16384;
 SELECT * FROM gtt_stats_count('gtt1');
 ANALYZE gtt1;
 SELECT * FROM gtt_stats_count('gtt1');

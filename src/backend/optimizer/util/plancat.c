@@ -26,6 +26,7 @@
 #include "access/transam.h"
 #include "access/xlog.h"
 #include "catalog/catalog.h"
+#include "catalog/global_temp.h"
 #include "catalog/heap.h"
 #include "catalog/index.h"
 #include "catalog/pg_am.h"
@@ -1668,8 +1669,20 @@ get_relation_statistics_worker(Oid relid, List **stainfos, RelOptInfo *rel,
 	Form_pg_statistic_ext_data dataForm;
 	HeapTuple	dtup;
 
-	cacheId = rel_is_global_temp(relid) ?
-		GLOBALTEMPSTATEXTDATASTXOID : STATEXTDATASTXOID;
+	if (rel_is_global_temp(relid))
+	{
+		/*
+		 * If this session has never used pg_global_temp_statistic_ext_data,
+		 * there is nothing to find, and looking would needlessly create local
+		 * storage for it.
+		 */
+		if (GetGlobalTempRelationInfo(GlobalTempStatisticExtDataRelationId) == NULL)
+			return;
+
+		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
+	}
+	else
+		cacheId = STATEXTDATASTXOID;
 
 	dtup = SearchSysCache2(cacheId,
 						   ObjectIdGetDatum(statOid), BoolGetDatum(inh));

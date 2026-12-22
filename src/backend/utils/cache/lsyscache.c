@@ -3507,6 +3507,14 @@ get_column_stats_tuple(Oid relid, AttrNumber attnum, bool inh)
 {
 	if (rel_is_global_temp(relid))
 	{
+		/*
+		 * If this session has never used pg_global_temp_statistic, there is
+		 * nothing to find, and looking would needlessly create local storage
+		 * for it.
+		 */
+		if (GetGlobalTempRelationInfo(GlobalTempStatisticRelationId) == NULL)
+			return NULL;
+
 		if (!GlobalTempRelationStatsAreValid(relid))
 			return NULL;
 
