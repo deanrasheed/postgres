@@ -10,9 +10,12 @@
 # Likewise, when another session changes the type of a column, this session's
 # statistics for the table become stale, so it ignores and deletes them.
 
+# Note: c is wide enough for its estimated width, and hence the row estimates
+# made without statistics, not to depend on the database encoding.
+
 setup
 {
-  CREATE GLOBAL TEMP TABLE gtt (a int, b int, c varchar(10));
+  CREATE GLOBAL TEMP TABLE gtt (a int, b int, c varchar(1000));
   CREATE STATISTICS gtt_stats ON a, b FROM gtt;
   CREATE GLOBAL TEMP TABLE gtt_parted (a int, b int) PARTITION BY LIST (a);
   CREATE GLOBAL TEMP TABLE gtt_p1 PARTITION OF gtt_parted FOR VALUES IN (1);
@@ -94,7 +97,7 @@ step est2 { SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1'''); }
 step dropstats2 { DROP STATISTICS gtt_stats; }
 step drop2 { DROP TABLE gtt; }
 step type2 { ALTER TABLE gtt ALTER COLUMN a TYPE text; }
-step typemod2 { ALTER TABLE gtt ALTER COLUMN c TYPE varchar(20); }
+step typemod2 { ALTER TABLE gtt ALTER COLUMN c TYPE varchar(2000); }
 step addcol2 { ALTER TABLE gtt ADD COLUMN d float8 DEFAULT random(); }
 step partedtype2 { ALTER TABLE gtt_parted ALTER COLUMN b TYPE text; }
 

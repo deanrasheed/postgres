@@ -240,7 +240,7 @@ step type2: ALTER TABLE gtt ALTER COLUMN a TYPE text;
 step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
 row_estimate
 ------------
-           4
+           1
 (1 row)
 
 step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
@@ -319,7 +319,7 @@ stats|ext_data
 step est1: SELECT row_estimate('SELECT * FROM gtt WHERE a = ''1''');
 row_estimate
 ------------
-           4
+           1
 (1 row)
 
 
@@ -340,7 +340,7 @@ step c2: COMMIT;
 step est1: <... completed>
 row_estimate
 ------------
-           4
+           1
 (1 row)
 
 step rows1: SELECT * FROM gtt_stats_rows;
@@ -394,7 +394,7 @@ c        |4                                       |{0,1,2,3}
 gtt_stats|[{"attributes": [1, 2], "ndistinct": 4}]|                
 (4 rows)
 
-step typemod2: ALTER TABLE gtt ALTER COLUMN c TYPE varchar(20);
+step typemod2: ALTER TABLE gtt ALTER COLUMN c TYPE varchar(2000);
 step stats1: SELECT * FROM gtt_stats_view ORDER BY 1;
 name     |n_distinct                              |most_common_vals
 ---------+----------------------------------------+----------------

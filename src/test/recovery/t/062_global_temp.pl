@@ -21,7 +21,9 @@ CREATE GLOBAL TEMP TABLE gtt_drop (a int);
 CREATE GLOBAL TEMP TABLE gtt_parted (a int) PARTITION BY LIST (a);
 CREATE GLOBAL TEMP TABLE gtt_p1 PARTITION OF gtt_parted FOR VALUES IN (1);
 CREATE GLOBAL TEMP SEQUENCE gts;
-CREATE TABLE perm AS SELECT 1 AS a;
+CREATE TABLE perm AS SELECT x AS a, x % 2 AS b FROM generate_series(1, 10) x;
+CREATE STATISTICS perm_stats ON a, (b + 1) FROM perm;
+ANALYZE perm;
 ));
 
 $primary->backup('backup');
@@ -36,7 +38,7 @@ SELECT count(*) FROM gtt;
 SELECT count(*) FROM gtt WHERE a = 1;
 SELECT count(*) FROM gtt_parted WHERE a = 1;
 SELECT count(*) FROM perm LEFT JOIN gtt USING (a) WHERE gtt.a IS NULL;)),
-	"0\n0\n0\n1",
+	"0\n0\n0\n10",
 	'global temporary tables are empty on standby');
 is( $standby->safe_psql(
 		'postgres', 'COPY gtt TO STDOUT; COPY gtt_parted TO STDOUT;'),
@@ -45,6 +47,16 @@ is( $standby->safe_psql(
 
 is( $standby->safe_psql('postgres', 'SELECT last_value, is_called FROM gts;'),
 	'1|f', 'global temporary sequence has its initial state on standby');
+
+# The statistics views, which include global temporary system catalogs, show
+# the statistics on permanent tables
+is( $standby->safe_psql(
+		'postgres', q(
+SELECT attname FROM pg_stats WHERE tablename = 'perm' ORDER BY attname;
+SELECT statistics_name FROM pg_stats_ext WHERE tablename = 'perm';
+SELECT expr FROM pg_stats_ext_exprs WHERE tablename = 'perm';)),
+	"a\nb\nperm_stats\n(b + 1)",
+	'can read statistics views on standby');
 
 # Transactions can commit, after using an ON COMMIT DELETE ROWS table
 is( $standby->safe_psql(
@@ -110,6 +122,10 @@ is( $session->query_safe(
 	),
 	"1\n0",
 	'ON COMMIT DELETE ROWS works after promotion');
+is( $session->query_safe(
+		q(ANALYZE gtt; SELECT count(*) FROM pg_stats WHERE tablename = 'gtt';)),
+	'3',
+	'ANALYZE works after promotion');
 is($session->query_safe(q(SELECT nextval('gts');)),
 	'1', 'sequence usable after promotion');
 is($session->query_safe('DISCARD GLOBAL TEMP; SELECT count(*) FROM gtt;'),
