@@ -1041,6 +1041,43 @@ DROP TABLE gtt1;
 DROP DOMAIN gtt_dom;
 
 --
+-- Read-only transactions can write to global temporary tables, as they can
+-- to local temporary tables, but not run other commands
+--
+CREATE GLOBAL TEMP TABLE gtt1 (a int PRIMARY KEY, b text);
+CREATE GLOBAL TEMP TABLE gtt2 (a int REFERENCES gtt1) PARTITION BY LIST (a);
+CREATE GLOBAL TEMP TABLE gtt2_p1 PARTITION OF gtt2 DEFAULT;
+CREATE TABLE perm (a int);
+BEGIN READ ONLY;
+INSERT INTO gtt1 VALUES (1, 'x'), (2, 'y'), (3, 'z');
+COPY gtt1 FROM stdin;
+4	copied
+\.
+INSERT INTO gtt2 VALUES (1), (4);
+UPDATE gtt1 SET b = 'updated' WHERE a = 1;
+DELETE FROM gtt1 WHERE a = 3;
+MERGE INTO gtt1 USING (VALUES (2)) v(a) ON gtt1.a = v.a
+  WHEN MATCHED THEN UPDATE SET b = 'merged';
+WITH ins AS (INSERT INTO gtt1 VALUES (5, 'cte') RETURNING *) SELECT * FROM ins;
+SELECT * FROM gtt1 ORDER BY a FOR UPDATE;
+SAVEPOINT sp;
+INSERT INTO gtt2 VALUES (3); -- fail (foreign key)
+ROLLBACK TO sp;
+INSERT INTO perm SELECT a FROM gtt1; -- fail
+ROLLBACK TO sp;
+WITH ins AS (INSERT INTO perm VALUES (1) RETURNING *)
+  INSERT INTO gtt1 SELECT a + 10 FROM ins; -- fail
+ROLLBACK TO sp;
+TRUNCATE gtt1; -- fail
+ROLLBACK TO sp;
+CREATE INDEX ON gtt1 (b); -- fail
+ROLLBACK TO sp;
+COMMIT;
+SELECT * FROM gtt1 ORDER BY a;
+SELECT * FROM gtt2 ORDER BY a;
+DROP TABLE gtt1, gtt2, perm;
+
+--
 -- ALTER TABLE
 --
 
@@ -1916,8 +1953,8 @@ SET ROLE regress_global_temp_user;
 SELECT * FROM frozen_xids_check();
 DROP TABLE gtt1;
 
--- They are lowered immediately when a relation acquires data (and not raised
--- again by a rollback), but only advanced on commit
+-- They are lowered immediately when a relation acquires data, but only
+-- advanced at the end of the transaction
 \c
 SET search_path = global_temp_tests;
 SET ROLE regress_global_temp_user;
@@ -2077,6 +2114,53 @@ COMMIT;
 SELECT * FROM gtt1;
 SELECT * FROM gtt_list ORDER BY 1;
 DISCARD GLOBAL TEMP;
+
+-- DISCARD is not allowed if any relation is in use by an active query or an
+-- open cursor, or has pending trigger events
+CREATE FUNCTION gtt_discard() RETURNS int
+LANGUAGE plpgsql AS
+$$
+BEGIN
+  DISCARD GLOBAL TEMP;
+  RETURN 1;
+END;
+$$;
+SELECT gtt_fill();
+SELECT gtt_discard() FROM gtt1; -- fail
+UPDATE gtt1 SET a = a + gtt_discard(); -- fail
+INSERT INTO gtt1 SELECT x + gtt_discard() FROM generate_series(10, 20) x; -- fail
+SELECT gtt_discard() FROM gtt2 WHERE a = 2; -- fail
+BEGIN;
+DECLARE c CURSOR FOR SELECT * FROM gtt1 ORDER BY a;
+FETCH c;
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP; -- fail
+ROLLBACK TO sp;
+FETCH c;
+CLOSE c;
+COMMIT;
+CREATE GLOBAL TEMP TABLE gtt3 (a int REFERENCES gtt1 DEFERRABLE INITIALLY DEFERRED);
+BEGIN;
+INSERT INTO gtt3 VALUES (1);
+SAVEPOINT sp;
+DISCARD GLOBAL TEMP; -- fail
+ROLLBACK TO sp;
+SET CONSTRAINTS ALL IMMEDIATE;
+DISCARD GLOBAL TEMP;
+COMMIT;
+SELECT * FROM gtt1;
+SELECT gtt_fill();
+SELECT gtt_discard();
+SELECT * FROM gtt1;
+-- DISCARD ALL closes any cursors first
+SELECT gtt_fill();
+DECLARE c CURSOR WITH HOLD FOR SELECT * FROM gtt1 ORDER BY a;
+DISCARD ALL;
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SELECT * FROM gtt1;
+DROP TABLE gtt3;
+DROP FUNCTION gtt_discard();
 
 -- DISCARD skips relations dropped in the current transaction
 SELECT gtt_fill();

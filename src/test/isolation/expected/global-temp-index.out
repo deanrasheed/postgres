@@ -672,6 +672,134 @@ a|b
 (1 row)
 
 
+starting permutation: ins2 idx1 ins2more state2 b2 disc2 ins2more state2 sel2 r2 state2 sel2
+step ins2: INSERT INTO gtt SELECT x, 's2 row ' || x FROM generate_series(1, 10) x;
+step idx1: CREATE INDEX gtt_b_idx ON gtt (b);
+step ins2more: INSERT INTO gtt VALUES (11, 's2 row 11');
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |f          |f          
+(1 row)
+
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step ins2more: INSERT INTO gtt VALUES (11, 's2 row 11');
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |t          |t          
+(1 row)
+
+step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
+ a|b        
+--+---------
+11|s2 row 11
+(1 row)
+
+step r2: ROLLBACK;
+step state2: SELECT * FROM idx_state('gtt_b_idx');
+global_valid|global_ready|local_valid|local_ready
+------------+------------+-----------+-----------
+t           |t           |f          |f          
+(1 row)
+
+step sel2: SELECT * FROM gtt WHERE b IN ('s2 row 5', 's2 row 11') ORDER BY a;
+ a|b        
+--+---------
+ 5|s2 row 5 
+11|s2 row 11
+(2 rows)
+
+
+starting permutation: pins2 ppidx1 pins2 pstate2 b2 disc2 pins2 pstate2 r2 pstate2
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step ppidx1: CREATE INDEX gtt_parted_a_idx ON gtt_parted (a);
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |f          |f          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
+
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |t          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |t          |t          
+(3 rows)
+
+step r2: ROLLBACK;
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |f          |f          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
+
+
+starting permutation: pins2 ppidx1 pins2 pstate2 b2 disc2 pins2 c2 pstate2
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step ppidx1: CREATE INDEX gtt_parted_a_idx ON gtt_parted (a);
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |f          |t          
+gtt_part1_a_idx |t           |t           |f          |f          
+gtt_part2_a_idx |t           |t           |f          |f          
+(3 rows)
+
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step pins2: INSERT INTO gtt_parted VALUES (1, 's2 p1'), (2, 's2 p2');
+step c2: COMMIT;
+step pstate2: 
+  SELECT 'gtt_parted_a_idx' AS idx, * FROM idx_state('gtt_parted_a_idx')
+  UNION ALL
+  SELECT 'gtt_part1_a_idx', * FROM idx_state('gtt_part1_a_idx')
+  UNION ALL
+  SELECT 'gtt_part2_a_idx', * FROM idx_state('gtt_part2_a_idx');
+
+idx             |global_valid|global_ready|local_valid|local_ready
+----------------+------------+------------+-----------+-----------
+gtt_parted_a_idx|t           |t           |t          |t          
+gtt_part1_a_idx |t           |t           |t          |t          
+gtt_part2_a_idx |t           |t           |t          |t          
+(3 rows)
+
+
 starting permutation: ropen2 b1 altype1 rins2 c1 rsel2 rins2
 step ropen2: SELECT count(*) FROM gtt_reuse;
 count

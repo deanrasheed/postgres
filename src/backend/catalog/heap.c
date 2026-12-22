@@ -4093,12 +4093,12 @@ heap_nontransactional_truncate(Relation rel)
 		gtr_info->relminmxid = InvalidMultiXactId;
 
 		/*
-		 * Schedule gtt_frozenxid and gtt_minmxid to be updated on commit.  It
-		 * might seem as though we could do it immediately, because the change
-		 * to this relation cannot be rolled back.  However, there may have
-		 * been changes to other relations in the current transaction that can
-		 * be rolled back, if the transaction aborts, so we have to defer this
-		 * until commit.
+		 * Schedule gtt_frozenxid and gtt_minmxid to be updated at the end of
+		 * the transaction.  It might seem as though we could do it
+		 * immediately, because the change to this relation cannot be rolled
+		 * back.  However, there may have been changes to other relations in
+		 * the current transaction that can be rolled back, if the transaction
+		 * aborts, so we have to defer this until then.
 		 */
 		UpdateGlobalTempFrozenXids(false);
 	}

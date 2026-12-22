@@ -31,7 +31,6 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "catalog/index.h"
-#include "catalog/namespace.h"
 #include "catalog/objectaccess.h"
 #include "catalog/pg_am_d.h"
 #include "catalog/pg_collation.h"
@@ -2840,7 +2839,7 @@ ri_FastPathCheck(RI_ConstraintInfo *riinfo,
 	 * the referenced table is temporary, as ExecCheckXactReadOnly() refuses
 	 * the SPI path's SELECT ... FOR KEY SHARE.
 	 */
-	if (XactReadOnly && !isTempNamespace(RelationGetNamespace(pk_rel)))
+	if (XactReadOnly && !RelationDataIsSessionLocal(pk_rel))
 		PreventCommandIfReadOnly("SELECT FOR KEY SHARE");
 
 	/*

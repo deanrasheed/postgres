@@ -805,9 +805,10 @@ ExecCheckPermissionsModified(Oid relOid, Oid userid, Bitmapset *modifiedCols,
  * unless we're in parallel mode, in which case don't even allow writes
  * to temp tables.
  *
- * Note: in a Hot Standby this would need to reject writes to temp
- * tables just as we do in parallel mode; but an HS standby can't have created
- * any temp tables in the first place, so no need to check that.
+ * Note: in a Hot Standby this needs to reject writes to temp tables just as
+ * we do in parallel mode.  An HS standby can't have created any local temp
+ * tables in the first place, so no need to check that, but it may have global
+ * temp tables, which are read-only there.
  */
 static void
 ExecCheckXactReadOnly(PlannedStmt *plannedstmt)
@@ -826,6 +827,9 @@ ExecCheckXactReadOnly(PlannedStmt *plannedstmt)
 			continue;
 
 		if (isTempNamespace(get_rel_namespace(perminfo->relid)))
+			continue;
+
+		if (rel_is_global_temp(perminfo->relid) && !RecoveryInProgress())
 			continue;
 
 		PreventCommandIfReadOnly(CreateCommandName((Node *) plannedstmt));

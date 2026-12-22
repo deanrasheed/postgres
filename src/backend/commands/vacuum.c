@@ -1551,9 +1551,6 @@ vac_update_relstats(Relation relation,
 	if (RelationIsGlobalTemp(relation))
 	{
 		gtr_info = GetGlobalTempRelationInfoForInPlaceUpdate(relid);
-		if (gtr_info == NULL)
-			elog(ERROR, "global temporary relation %u is not initialized",
-				 relid);
 		rd = NULL;
 		ctup = NULL;
 		inplace_state = NULL;
@@ -1633,7 +1630,18 @@ vac_update_relstats(Relation relation,
 	 * towards gtt_frozenxid for this backend and allows
 	 * vac_update_datfrozenxid() to advance datfrozenxid once every backend
 	 * accessing the relation has vacuumed it.
+	 *
+	 * If our local instance of a global temporary relation is empty (perhaps
+	 * because VACUUM just truncated it), its frozenxid and minmulti are
+	 * invalid, and we leave them that way, so that it doesn't hold back
+	 * datfrozenxid.
 	 */
+	if (gtr_info != NULL && !TransactionIdIsValid(gtr_info->relfrozenxid))
+	{
+		frozenxid = InvalidTransactionId;
+		minmulti = InvalidMultiXactId;
+	}
+
 	oldfrozenxid = GetEffective_relfrozenxid(pgcform, gtr_info);
 	futurexid = false;
 	if (frozenxid_updated)

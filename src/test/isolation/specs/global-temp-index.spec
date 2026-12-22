@@ -206,6 +206,13 @@ permutation open2 pk1 b2 ins2 r2 pkstate2 ins2 ins2dup
 # index must be invalid in s2
 permutation ins2 idx1 b2 disc2 ins2more state2 r2 state2 sel2
 
+# Likewise if the index had already been marked invalid in this session, and
+# for any partitioned index that it belongs to
+permutation ins2 idx1 ins2more state2 b2 disc2 ins2more state2 sel2 r2 state2
+            sel2
+permutation pins2 ppidx1 pins2 pstate2 b2 disc2 pins2 pstate2 r2 pstate2
+permutation pins2 ppidx1 pins2 pstate2 b2 disc2 pins2 c2 pstate2
+
 # s1 changes a column's type without a rewrite, recreating the index, while s2
 # has opened the table, but has no data in it, and is waiting to insert
 permutation ropen2 b1 altype1 rins2 c1 rsel2 rins2

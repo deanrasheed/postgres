@@ -2376,15 +2376,6 @@ get_rel_tablespace(Oid relid)
 		Oid			result;
 
 		result = reltup->reltablespace;
-
-		/* Global temporary relations may override reltablespace locally */
-		if (reltup->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
-		{
-			GtrInfo    *gtr_info = GetGlobalTempRelationInfo(relid);
-
-			if (gtr_info != NULL)
-				result = gtr_info->reltablespace;
-		}
 		ReleaseSysCache(tp);
 		return result;
 	}

@@ -265,7 +265,8 @@ static SubTransactionId processed_dropped_subid = InvalidSubTransactionId;
  * update_global_temp_frozenxids
  *
  *	Flag indicating that this backend's gtt_frozenxid and gtt_minmxid need to
- *	be updated on commit.  See comments in UpdateGlobalTempFrozenXids().
+ *	be updated at the end of the transaction.  See comments in
+ *	UpdateGlobalTempFrozenXids().
  */
 static bool update_global_temp_frozenxids = false;
 
@@ -277,10 +278,10 @@ static SubTransactionId discard_subid = InvalidSubTransactionId;
 /*
  * gtr_shared_usage
  *
- *	Shared hash table recording all global temporary relation usage across all
- *	databases and backends.  For each relation, "usage_count" records the
- *	number of backends (including us) using the relation.  Entries are
- *	removed when the usage count hits zero.
+ *	Shared hash table recording which global temporary relations have data in
+ *	them, across all databases and backends.  For each relation, "usage_count"
+ *	records the number of backends (including us) that have data in the
+ *	relation.  Entries are removed when the usage count hits zero.
  */
 typedef struct GtrSharedUsageKey
 {
@@ -291,7 +292,7 @@ typedef struct GtrSharedUsageKey
 typedef struct GtrSharedUsageEntry
 {
 	GtrSharedUsageKey key;		/* lookup key: (dbid, relid) of relation */
-	int			usage_count;	/* number of backends accessing relation */
+	int			usage_count;	/* number of backends with data in it */
 } GtrSharedUsageEntry;
 
 static const dshash_parameters gtr_shared_usage_params = {
@@ -915,14 +916,13 @@ gtr_get_info_for_update(GtrEntry *gtr_entry)
  *	valid frozen XIDs.
  *
  *	Lowering these values is always safe, even if the transaction is later
- *	rolled back (they are recomputed from scratch at the next commit that
- *	requests it).  Doing it straight away is necessary, because at commit,
- *	the recompute happens after ProcArrayEndTransaction(), so there would
- *	otherwise be a window in which our XID is no longer running, but our
- *	advertised values don't yet cover our data, allowing another backend to
- *	advance datfrozenxid past XIDs in it.  It also covers the case where data
- *	is written in a transaction that rolls back, since the storage remains
- *	non-empty after the rollback, but no recompute happens on abort.
+ *	rolled back, since they are recomputed from scratch at the end of the
+ *	transaction.  Doing it straight away is necessary, because the recompute
+ *	happens after ProcArrayEndTransaction(), so there would otherwise be a
+ *	window in which our XID is no longer running, but our advertised values
+ *	don't yet cover our data, allowing another backend to advance datfrozenxid
+ *	past XIDs in it.  (This applies on abort too, since storage that has been
+ *	written to remains non-empty after a rollback.)
  */
 static void
 gtr_lower_global_temp_frozen_xids(TransactionId relfrozenxid,
@@ -1230,8 +1230,8 @@ AtEOSubXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit,
  * gtr_update_global_temp_frozen_xids
  *
  *	Update this backend's gtt_frozenxid and gtt_minmxid values, setting them
- *	to the minimum relfrozenxid and relminmxid values over all in-use global
- *	temporary tables.
+ *	to the minimum relfrozenxid and relminmxid values over all global
+ *	temporary tables that we have data in.
  */
 static void
 gtr_update_global_temp_frozen_xids(void)
@@ -1244,7 +1244,7 @@ gtr_update_global_temp_frozen_xids(void)
 		HASH_SEQ_STATUS status;
 		GtrEntry   *gtr_entry;
 
-		/* Scan all usage records for the new minimum xid values */
+		/* Scan all entries for the new minimum xid values */
 		hash_seq_init(&status, gtr_entries);
 		while ((gtr_entry = hash_seq_search(&status)) != NULL)
 		{
@@ -1300,17 +1300,14 @@ TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 
 	if (create)
 	{
-		bool		found;
 		SMgrRelation srel;
 
 		/* Initialize the storage table, if necessary */
 		gtr_init_storage_table();
 
-		/* Insert an entry to track the storage */
-		storage_entry = hash_search(gtr_storage, &rlocator, HASH_ENTER,
-									&found);
-		if (found)
-			elog(ERROR, "Storage already exists for relation %u", relid);
+		/* Should not already be tracking the storage */
+		if (FIND_STORAGE_ENTRY(rlocator) != NULL)
+			elog(ERROR, "storage already exists for relation %u", relid);
 
 		/*
 		 * We're about to create storage for a global temporary relation.
@@ -1325,11 +1322,14 @@ TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 		smgrclose(srel);
 
 		/*
-		 * If the creation is transactional, mark the storage as created in
-		 * the current subtransaction, so that it is deleted on rollback.
-		 * Otherwise, it has no subtransaction, as if it had been created in
-		 * an earlier transaction, and there's no need for eoxact cleanup.
+		 * Insert an entry to track the storage.  If the creation is
+		 * transactional, mark the storage as created in the current
+		 * subtransaction, so that it is deleted on rollback.  Otherwise, it
+		 * has no subtransaction, as if it had been created in an earlier
+		 * transaction, and there's no need for eoxact cleanup.  Nothing here can fail after the entry has
+		 * been inserted, so it is never left partly filled in.
 		 */
+		storage_entry = hash_search(gtr_storage, &rlocator, HASH_ENTER, NULL);
 		storage_entry->owner.relid = relid;
 		storage_entry->owner.subid = InvalidSubTransactionId;
 		storage_entry->owner.prev = NULL;
@@ -2055,9 +2055,10 @@ RegisterGlobalTempRelation(Relation relation, bool transactional)
 		/*
 		 * If this backend's gtt_frozenxid and gtt_minmxid haven't been set
 		 * yet (this is the first global temporary relation accessed in this
-		 * session), then schedule them to be updated on commit, to account
-		 * for this relation.  If they have been set, it must have been from
-		 * an earlier transaction, so this relation will not affect them.
+		 * session), then schedule them to be updated at the end of the
+		 * transaction, to account for this relation.  If they have been set,
+		 * it must have been from an earlier transaction, so this relation
+		 * will not affect them.
 		 */
 		if (!TransactionIdIsValid(MyProc->gtt_frozenxid) ||
 			!MultiXactIdIsValid(MyProc->gtt_minmxid))
@@ -2097,7 +2098,7 @@ ForgetGlobalTempRelation(Oid relid)
 	gtr_entry->dropped_subid = GetCurrentSubTransactionId();
 	EOXactListAdd(relid);
 
-	/* Schedule gtt_frozenxid and gtt_minmxid to be updated on commit */
+	/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
 	UpdateGlobalTempFrozenXids(false);
 }
 
@@ -2152,15 +2153,16 @@ InvalidateGlobalTempRelation(Oid relid)
 
 	/*
 	 * We can't do any DB access here, so just make a record of the
-	 * invalidations that might be of interest to us (those for in-use global
-	 * temporary relations).  We don't care about global temporary relations
-	 * that we haven't touched, or any other types of relations.
+	 * invalidations that might be of interest to us (those for global
+	 * temporary relations used in this session).  We don't care about global
+	 * temporary relations that we haven't touched, or any other types of
+	 * relations.
 	 */
 	if (OidIsValid(relid))
 	{
 		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
 
-		/* Invalidate rel if it's a locally in-use global temp relation */
+		/* Invalidate rel if it's a global temp relation that we've used */
 		if (gtr_entry != NULL)
 		{
 			gtr_entry->stats_state = GTR_STATS_UNKNOWN;
@@ -2326,7 +2328,7 @@ ProcessInvalidatedGlobalTempRelations(void)
 		 */
 		gtr_remove_dropped_statistics();
 
-		/* Schedule gtt_frozenxid and gtt_minmxid to be updated on commit */
+		/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
 		UpdateGlobalTempFrozenXids(false);
 
 		/* All dropped relations have been processed, as of this subxact */
@@ -2569,15 +2571,15 @@ gtr_remove_stale_statistics(List *relids)
  * UpdateGlobalTempFrozenXids
  *
  *	Update this backend's gtt_frozenxid and gtt_minmxid values, setting them
- *	to the minimum relfrozenxid and relminmxid values over all in-use global
- *	temporary tables.
+ *	to the minimum relfrozenxid and relminmxid values over all global
+ *	temporary tables that we have data in.
  *
  *	If "immediate" is true, the change takes place immediately, and cannot be
  *	rolled back.  This is only safe if none of the changes to any relation's
  *	frozen Xids can be rolled back, so really only VACUUM qualifies.
  *
- *	If "immediate" is false, the updates are deferred until main transaction
- *	commit.  This is required in cases where some or all of the changes made
+ *	If "immediate" is false, the updates are deferred until the end of the main
+ *	transaction.  This is required in cases where some or all of the changes made
  *	may be rolled back (e.g., a DROP that makes it seem as though
  *	gtt_frozenxid and/or gtt_minmxid can be advanced, only to be rolled back).
  *	Other backends must only see the final state that we commit.
@@ -2589,7 +2591,7 @@ UpdateGlobalTempFrozenXids(bool immediate)
 		/* Update gtt_frozenxid and gtt_minmxid immediately */
 		gtr_update_global_temp_frozen_xids();
 	else
-		/* Flag gtt_frozenxid and gtt_minmxid to be updated on commit */
+		/* Flag gtt_frozenxid and gtt_minmxid to be updated at end of xact */
 		update_global_temp_frozenxids = true;
 }
 
@@ -2744,12 +2746,15 @@ AtEOXact_GlobalTempRelation(bool isCommit)
 	discard_subid = InvalidSubTransactionId;
 
 	/*
-	 * Finally, on commit, update gtt_frozenxid and gtt_minmxid, if requested.
+	 * Finally, update gtt_frozenxid and gtt_minmxid, if requested.  This is
+	 * done on abort too, since they may have been lowered to cover a relation
+	 * whose initialization has now been rolled back.
 	 *
 	 * Note that any GTR entries for dropped relations will have been removed
-	 * by this point.
+	 * by this point, and any changes that were rolled back will have been
+	 * undone.
 	 */
-	if (update_global_temp_frozenxids && isCommit)
+	if (update_global_temp_frozenxids)
 		gtr_update_global_temp_frozen_xids();
 
 	update_global_temp_frozenxids = false;
@@ -2833,11 +2838,11 @@ AtEOSubXact_GlobalTempRelation(bool isCommit, SubTransactionId mySubid,
 /*
  * GlobalTempRelationHasData
  *
- *	Test if the specified global temporary relation is in use in this backend.
+ *	Test if this backend has data in the specified global temporary relation.
  *
- *	Note: Relations with empty physical storage are not counted as "in use".
- *	For example, a table that has been opened, but never written to, or a
- *	table that has been TRUNCATEd is not counted.
+ *	Note: Relations with empty physical storage are not counted as having
+ *	data.  For example, a table that has been opened, but never written to, or
+ *	a table that has been TRUNCATEd is not counted.
  */
 bool
 GlobalTempRelationHasData(Oid relid)
@@ -2982,13 +2987,13 @@ GlobalTempRelationColumnTypeChanged(Oid relid, AttrNumber attnum,
 /*
  * OtherSessionHasGlobalTempData
  *
- *	Test if any other backend is using the specified global temporary
+ *	Test if any other backend has data in the specified global temporary
  *	relation.  The caller should have an exclusive lock on the relation, or
  *	else the result could be quickly out-dated.
  *
- *	Note: Relations with empty physical storage are not counted as "in use".
- *	For example, a table that has been opened, but never written to, or a
- *	table that has been TRUNCATEd is not counted.
+ *	Note: Relations with empty physical storage are not counted as having
+ *	data.  For example, a table that has been opened, but never written to, or
+ *	a table that has been TRUNCATEd is not counted.
  */
 bool
 OtherSessionHasGlobalTempData(Oid relid)
@@ -3029,13 +3034,13 @@ OtherSessionHasGlobalTempData(Oid relid)
 /*
  * GetAllGlobalTempRelationsWithData
  *
- *	Returns a list of OIDs of all global temporary relations in use (by any
- *	backend, including us) in the specified database (or all databases, if
- *	dbid is InvalidOid).
+ *	Returns a list of OIDs of all global temporary relations that any backend
+ *	(including us) has data in, in the specified database (or all databases,
+ *	if dbid is InvalidOid).
  *
- *	Note: Relations with empty physical storage are not counted as "in use".
- *	For example, a table that has been opened, but never written to, or a
- *	table that has been TRUNCATEd is not counted.
+ *	Note: Relations with empty physical storage are not counted as having
+ *	data.  For example, a table that has been opened, but never written to, or
+ *	a table that has been TRUNCATEd is not counted.
  *
  *	Note: The result may be almost immediately out-dated.
  */
@@ -3088,7 +3093,7 @@ GetGlobalTempRelationInfo(Oid relid)
  *	Returns an updatable copy of the session-local information held for a
  *	global temporary relation used in the current session.  The return value
  *	is guaranteed to be non-NULL (it is an error to call this for anything
- *	other than an in-use global temporary relation).
+ *	other than a global temporary relation initialized in this session).
  *
  *	The caller may directly edit any fields of the returned struct.  Any edits
  *	made will be automatically saved/reverted on (sub)commit/rollback.
@@ -3113,7 +3118,8 @@ GetGlobalTempRelationInfoForUpdate(Oid relid)
  *	Returns an in-place updatable copy of the session-local information held
  *	for a global temporary relation used in the current session.  The return
  *	value is guaranteed to be non-NULL (it is an error to call this for
- *	anything other than an in-use global temporary relation).
+ *	anything other than a global temporary relation initialized in this
+ *	session).
  *
  *	The caller may directly edit any fields of the returned struct, but any
  *	edits made are non-transactional, like systable_inplace_update_*().
@@ -3136,11 +3142,11 @@ GetGlobalTempRelationInfoForInPlaceUpdate(Oid relid)
  *
  *	Get the effective pg_class tuple for a relation.
  *
- *	This will fetch the pg_class tuple for the relation and then, if it's an
- *	in-use global temporary relation, fetch the corresponding GtrInfo and use
- *	the values in it to override the corresponding values in the pg_class
- *	tuple.  Thus, the result represents the effective state of the relation in
- *	this session.
+ *	This will fetch the pg_class tuple for the relation and then, if it's a
+ *	global temporary relation used in this session, fetch the corresponding
+ *	GtrInfo and use the values in it to override the corresponding values in
+ *	the pg_class tuple.  Thus, the result represents the effective state of
+ *	the relation in this session.
  *
  *	For a global temporary relation that has not yet been opened in this
  *	session, there will be no GtrInfo, and the pg_class tuple will be returned
@@ -3174,11 +3180,11 @@ GetEffectivePgClassTuple(Oid relid)
  *
  *	Get the effective pg_index tuple for an index relation.
  *
- *	This will fetch the pg_index tuple for the relation and then, if it's an
- *	in-use global temporary relation, fetch the corresponding GtrInfo and use
- *	the values in it to override the corresponding values in the pg_index
- *	tuple.  Thus, the result represents the effective state of the index
- *	relation in this session.
+ *	This will fetch the pg_index tuple for the relation and then, if it's a
+ *	global temporary relation used in this session, fetch the corresponding
+ *	GtrInfo and use the values in it to override the corresponding values in
+ *	the pg_index tuple.  Thus, the result represents the effective state of
+ *	the index relation in this session.
  *
  *	For a global temporary index relation that has not yet been opened in this
  *	session, there will be no GtrInfo, and the pg_index tuple will be returned
@@ -3274,6 +3280,7 @@ DiscardGlobalTempRelations(void)
 
 	foreach_oid(relid, relids)
 	{
+		Relation	rel;
 		RelFileNumber newrelfilenumber;
 		GtrInfo    *gtr_info;
 
@@ -3292,14 +3299,19 @@ DiscardGlobalTempRelations(void)
 		if (gtr_entry == NULL)
 			continue;
 
-		if (RELKIND_HAS_STORAGE(gtr_entry->relkind))
+		rel = try_relation_open(relid, RowExclusiveLock);
+		if (rel == NULL)
+			continue;
+
+		/*
+		 * As with TRUNCATE, we must not discard a relation that is in use by
+		 * an open cursor, or by the query that called us, or that has pending
+		 * trigger events.
+		 */
+		CheckTableNotInUse(rel, "DISCARD GLOBAL TEMP");
+
+		if (RELKIND_HAS_STORAGE(rel->rd_rel->relkind))
 		{
-			Relation	rel;
-
-			rel = try_relation_open(relid, RowExclusiveLock);
-			if (rel == NULL)
-				continue;
-
 			newrelfilenumber =
 				GetNewRelFileNumber(rel->rd_rel->reltablespace,
 									NULL,
@@ -3308,11 +3320,11 @@ DiscardGlobalTempRelations(void)
 			RelationDropStorage(rel);
 
 			RelationAssumeNewRelfilelocator(rel);
-
-			relation_close(rel, NoLock);
 		}
 		else
 			newrelfilenumber = 0;
+
+		relation_close(rel, NoLock);
 
 		/* Opening the relation may have processed invalidations */
 		gtr_entry = FIND_GTR_ENTRY(relid);
@@ -3336,6 +3348,18 @@ DiscardGlobalTempRelations(void)
 		gtr_info->stats_natts = 0;
 		gtr_info->stats_attversion = InvalidXLogRecPtr;
 		gtr_entry->stats_state = GTR_STATS_VALID;
+
+		/*
+		 * An invalid index becomes valid, since its table is now empty (see
+		 * InitGlobalTempRelation()).
+		 */
+		if (gtr_entry->relkind == RELKIND_INDEX &&
+			!(gtr_info->indisvalid && gtr_info->indisready))
+		{
+			gtr_info->indisvalid = true;
+			gtr_info->indisready = true;
+			GlobalTempIndexValidityChanged(relid);
+		}
 
 		/* The relation no longer has data (cleared at commit) */
 		gtr_update_has_data(gtr_entry);

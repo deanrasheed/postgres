@@ -4097,7 +4097,8 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 			CacheInvalidateRelcacheByTuple(tuple);
 
 			/*
-			 * Schedule gtt_frozenxid and gtt_minmxid to be updated on commit.
+			 * Schedule gtt_frozenxid and gtt_minmxid to be updated at the end
+			 * of the transaction.
 			 */
 			UpdateGlobalTempFrozenXids(false);
 		}

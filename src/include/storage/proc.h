@@ -389,9 +389,9 @@ typedef struct PGPROC
 	 ************************************************************************/
 
 	TransactionId gtt_frozenxid;	/* minimum relfrozenxid over all global
-									 * temporary tables in use */
+									 * temporary tables with data */
 	MultiXactId gtt_minmxid;	/* minimum relminmxid over all global
-								 * temporary tables in use */
+								 * temporary tables with data */
 }
 PGPROC;
 
