@@ -1281,20 +1281,15 @@ gtr_update_global_temp_frozen_xids(void)
  *	temporary relation, and arrange for all storage created to be deleted on
  *	backend exit.
  *
- *	Normally, the creation or deletion of storage is transactional, and is
- *	undone if the (sub)transaction rolls back.  However, storage may also be
- *	created non-transactionally (transactional = false), in which case it
- *	survives rollback.  This is used when a global temporary sequence created
- *	by another session is initialized in this session (see
- *	InitGlobalTempRelation()).  Deleting storage is always transactional.
+ *	The creation or deletion of storage is transactional, and is undone if the
+ *	(sub)transaction rolls back.
  *
  *	This is called for global temporary relations whenever storage is created
  *	using RelationCreateStorage() or deleted using RelationDropStorage().
  */
 void
 TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
-							   ProcNumber backend, bool create,
-							   bool transactional)
+							   ProcNumber backend, bool create)
 {
 	GtrStorageEntry *storage_entry;
 
@@ -1322,11 +1317,8 @@ TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 		smgrclose(srel);
 
 		/*
-		 * Insert an entry to track the storage.  If the creation is
-		 * transactional, mark the storage as created in the current
-		 * subtransaction, so that it is deleted on rollback.  Otherwise, it
-		 * has no subtransaction, as if it had been created in an earlier
-		 * transaction, and there's no need for eoxact cleanup.  Nothing here can fail after the entry has
+		 * Insert an entry to track the storage, marked as created in the
+		 * current subtransaction.  Nothing here can fail after the entry has
 		 * been inserted, so it is never left partly filled in.
 		 */
 		storage_entry = hash_search(gtr_storage, &rlocator, HASH_ENTER, NULL);
@@ -1334,17 +1326,11 @@ TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
 		storage_entry->owner.subid = InvalidSubTransactionId;
 		storage_entry->owner.prev = NULL;
 		storage_entry->is_nonempty = false;
-		storage_entry->created_subid = transactional ?
-			GetCurrentSubTransactionId() : InvalidSubTransactionId;
+		storage_entry->created_subid = GetCurrentSubTransactionId();
 		storage_entry->dropped_subid = InvalidSubTransactionId;
-
-		if (!transactional)
-			return;
 	}
 	else
 	{
-		Assert(transactional);
-
 		/*
 		 * Mark the storage as deleted in the current subtransaction.
 		 *
@@ -1608,7 +1594,7 @@ InitGlobalTempRelation(Relation relation)
 			RelationCreateStorage(relation->rd_id,
 								  relation->rd_locator,
 								  relation->rd_rel->relpersistence,
-								  transactional);
+								  true);
 
 		/*
 		 * Register the relation's ON COMMIT action, if it's DELETE ROWS (may
@@ -1719,6 +1705,20 @@ InitGlobalTempRelation(Relation relation)
 	 */
 	if (new_index_storage)
 		gtr_tie_index_to_heap_storage(relation, new_entry);
+
+	/*
+	 * Similarly, if we're initializing a sequence non-transactionally, its
+	 * storage must survive rollback too, now that it has been filled in.  If
+	 * we failed before getting here, the storage is deleted on rollback, and
+	 * we start again from scratch the next time that the sequence is opened.
+	 */
+	if (!transactional)
+	{
+		RelationPreserveStorage(relation->rd_locator, false);
+		storage_entry = FIND_STORAGE_ENTRY(relation->rd_locator);
+		Assert(storage_entry != NULL);
+		storage_entry->created_subid = InvalidSubTransactionId;
+	}
 
 	/*
 	 * Recheck the validity of this session's column statistics for the

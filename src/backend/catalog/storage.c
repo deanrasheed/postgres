@@ -132,6 +132,9 @@ RelationCreateStorage(Oid relid, RelFileLocator rlocator, char relpersistence,
 	/* relid is only needed for global temporary relations */
 	Assert(OidIsValid(relid) || relpersistence != RELPERSISTENCE_GLOBAL_TEMP);
 
+	/* Creating storage for them is always transactional */
+	Assert(register_delete || relpersistence != RELPERSISTENCE_GLOBAL_TEMP);
+
 	switch (relpersistence)
 	{
 		case RELPERSISTENCE_TEMP:
@@ -141,8 +144,7 @@ RelationCreateStorage(Oid relid, RelFileLocator rlocator, char relpersistence,
 		case RELPERSISTENCE_GLOBAL_TEMP:
 			/* Track storage created for global temporary relations */
 			procNumber = ProcNumberForTempRelations();
-			TrackGlobalTempRelationStorage(relid, rlocator, procNumber, true,
-										   register_delete);
+			TrackGlobalTempRelationStorage(relid, rlocator, procNumber, true);
 			needs_wal = false;
 			break;
 		case RELPERSISTENCE_UNLOGGED:
@@ -222,7 +224,7 @@ RelationDropStorage(Relation rel)
 	/* Track to-be-deleted storage for global temporary relations */
 	if (RelationIsGlobalTemp(rel))
 		TrackGlobalTempRelationStorage(rel->rd_id, rel->rd_locator,
-									   rel->rd_backend, false, true);
+									   rel->rd_backend, false);
 
 	/* Add the relation to the list of stuff to delete at commit */
 	pending = (PendingRelDelete *)

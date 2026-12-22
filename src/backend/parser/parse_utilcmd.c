@@ -502,7 +502,6 @@ generateSerialExtraStmts(CreateStmtContext *cxt, ColumnDef *column,
 	 * existing table, so we copy the persistence from there.
 	 */
 	seqpersistence = cxt->rel ? cxt->rel->rd_rel->relpersistence : cxt->relation->relpersistence;
-
 	if (loggedEl)
 	{
 		if (seqpersistence == RELPERSISTENCE_TEMP ||

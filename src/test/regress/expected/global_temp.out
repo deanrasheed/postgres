@@ -4893,6 +4893,69 @@ SELECT nextval('gtt_seq');
       20
 (1 row)
 
+-- However, if the initialization itself fails, it is undone, so that it can
+-- be retried.  Make it fail by using cursors to pin all the local buffers.
+\c
+SET search_path = global_temp_tests;
+SET ROLE regress_global_temp_user;
+SET temp_buffers = 100;
+CREATE TEMP TABLE pin_test (a int, b text) WITH (fillfactor = 10);
+INSERT INTO pin_test SELECT x, repeat('x', 1000) FROM generate_series(1, 100) x;
+CREATE FUNCTION pin_buffers() RETURNS void
+LANGUAGE plpgsql AS
+$$
+DECLARE
+  c refcursor;
+  r record;
+BEGIN
+  FOR i IN 0 .. 99 LOOP
+    c := 'c' || i;
+    OPEN c FOR EXECUTE format('SELECT * FROM pin_test WHERE ctid = %L',
+                              format('(%s,1)', i));
+    FETCH c INTO r;
+  END LOOP;
+END;
+$$;
+BEGIN;
+SELECT pin_buffers();
+ pin_buffers 
+-------------
+ 
+(1 row)
+
+SAVEPOINT sp;
+SELECT nextval('gtt_seq'); -- fail
+ERROR:  could not find an unpinned local buffer
+ROLLBACK TO sp;
+SELECT * FROM gtt_state('gtt_seq');
+   rel   | initialized | has_data | relfilenode 
+---------+-------------+----------+-------------
+ gtt_seq | f           |          | 
+(1 row)
+
+COMMIT;
+SELECT nextval('gtt_seq');
+ nextval 
+---------
+      10
+(1 row)
+
+BEGIN;
+SELECT nextval('gtt_seq');
+ nextval 
+---------
+      15
+(1 row)
+
+ROLLBACK;
+SELECT nextval('gtt_seq');
+ nextval 
+---------
+      20
+(1 row)
+
+DROP TABLE pin_test;
+DROP FUNCTION pin_buffers();
 -- Sequence functions and ALTER SEQUENCE RESTART only affect this session's
 -- state.  Global temporary sequences can be used in read-only transactions.
 SELECT setval('gtt_seq', 100);
