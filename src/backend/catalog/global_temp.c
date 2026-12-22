@@ -1151,6 +1151,15 @@ AtEOXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit)
 
 			Assert(prev != NULL);
 			gtr_entry->history = *prev;
+
+			/*
+			 * The relcache entry might have been rebuilt since the relation
+			 * information was edited (e.g., to process an invalidation
+			 * message after a DISCARD), in which case it would still refer to
+			 * the new storage, so make sure that it is rebuilt again.
+			 */
+			RelationMarkInvalid(gtr_entry->relid);
+
 			gtr_info_restored(gtr_entry, &old_info);
 			restored = true;
 		}
@@ -1246,6 +1255,10 @@ AtEOSubXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit,
 
 			Assert(prev != NULL);
 			gtr_entry->history = *prev;
+
+			/* As above, make sure that the relcache entry is rebuilt */
+			RelationMarkInvalid(gtr_entry->relid);
+
 			gtr_info_restored(gtr_entry, &old_info);
 
 			/* Subrollback (of e.g., REINDEX) might change "has data" */

@@ -48,6 +48,7 @@ step used1 { SELECT * FROM gtt_used ORDER BY rel; }
 step disc1 { DISCARD GLOBAL TEMP; }
 step analyze1 { ANALYZE gtt; }
 step vacuum1 { VACUUM gtt; }
+step alter1 { ALTER TABLE gtt ALTER COLUMN val SET STATISTICS 10; }
 step drop1 { DROP TABLE gtt; }
 step create1 { CREATE GLOBAL TEMP TABLE gtt2 (a int); }
 step drop2_1 { DROP TABLE gtt2; }
@@ -130,6 +131,11 @@ permutation insd1 b1 insd1 r1 b2 dropd2 ins1 r2 used1 sel1 used1
 permutation ins1 ins2 disc2 sel1 sel2 used2 ins2 disc1 sel1 sel2 used1
 permutation ins1 ins2 b1 disc1 sel2 ins2b c1 sel1 sel2
 permutation ins1 ins2 b1 disc1 b2 disc2 c2 c1 sel1 sel2
+
+# If DISCARD is rolled back, after processing an invalidation message for the
+# table from another session, this session's original data is restored
+permutation ins2 b2 disc2 alter1 used2 r2 sel2 ins2
+permutation ins2 b2 sp2 disc2 alter1 used2 rsp2 sel2 c2 sel2 ins2
 
 # ANALYZE and VACUUM don't block, or wait for, other sessions using the table
 permutation ins1 ins2 b1 analyze1 analyze2 c1

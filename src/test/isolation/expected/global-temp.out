@@ -409,6 +409,58 @@ key|val
 (0 rows)
 
 
+starting permutation: ins2 b2 disc2 alter1 used2 r2 sel2 ins2
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b2: BEGIN;
+step disc2: DISCARD GLOBAL TEMP;
+step alter1: ALTER TABLE gtt ALTER COLUMN val SET STATISTICS 10;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|f       
+(2 rows)
+
+step r2: ROLLBACK;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+ERROR:  duplicate key value violates unique constraint "gtt_pkey"
+
+starting permutation: ins2 b2 sp2 disc2 alter1 used2 rsp2 sel2 c2 sel2 ins2
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+step b2: BEGIN;
+step sp2: SAVEPOINT sp;
+step disc2: DISCARD GLOBAL TEMP;
+step alter1: ALTER TABLE gtt ALTER COLUMN val SET STATISTICS 10;
+step used2: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |f       
+gtt_pkey|f       
+(2 rows)
+
+step rsp2: ROLLBACK TO SAVEPOINT sp;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step c2: COMMIT;
+step sel2: SELECT * FROM gtt;
+key|val
+---+---
+  1|s2 
+(1 row)
+
+step ins2: INSERT INTO gtt VALUES (1, 's2');
+ERROR:  duplicate key value violates unique constraint "gtt_pkey"
+
 starting permutation: ins1 ins2 b1 analyze1 analyze2 c1
 step ins1: INSERT INTO gtt VALUES (1, 's1');
 step ins2: INSERT INTO gtt VALUES (1, 's2');
