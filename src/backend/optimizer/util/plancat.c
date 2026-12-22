@@ -152,8 +152,14 @@ get_relation_info(PlannerInfo *root, Oid relationObjectId, bool inhparent,
 					 errdetail_relkind_not_supported(relation->rd_rel->relkind)));
 	}
 
-	/* Temporary and unlogged relations are inaccessible during recovery. */
-	if (!RelationIsPermanent(relation) && RecoveryInProgress())
+	/*
+	 * Temporary and unlogged relations are inaccessible during recovery,
+	 * except for global temporary relations, which can be read, but are
+	 * always empty, since each session starts with its own empty storage and
+	 * cannot write to it.
+	 */
+	if (!RelationIsPermanent(relation) && !RelationIsGlobalTemp(relation) &&
+		RecoveryInProgress())
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot access temporary or unlogged relations during recovery")));

@@ -2415,6 +2415,28 @@ get_rel_persistence(Oid relid)
 }
 
 /*
+ * get_rel_oncommit
+ *
+ *		Returns the reloncommit associated with a given relation, or '\0' if
+ *		the relation doesn't exist.
+ */
+char
+get_rel_oncommit(Oid relid)
+{
+	HeapTuple	tp;
+	char		result = '\0';
+
+	tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tp))
+	{
+		result = ((Form_pg_class) GETSTRUCT(tp))->reloncommit;
+		ReleaseSysCache(tp);
+	}
+
+	return result;
+}
+
+/*
  * rel_is_global_temp
  *
  *		Returns true if the given relation is a global temporary relation.

@@ -1533,7 +1533,9 @@ InitGlobalTempRelation(Relation relation)
 	 * may open global temporary relations from parallel workers.  In that
 	 * case, if the relation hasn't already been initialized, we leave it
 	 * uninitialized, with no storage or usage records, and error out if such
-	 * a function actually attempts to read from the relation.
+	 * a function actually attempts to read from the relation.  This may also
+	 * happen in the parallel leader, in which case rd_gtrinit remains false,
+	 * and we try again the next time that the relation is opened.
 	 */
 	if (IsInParallelMode() || IsParallelWorker())
 		return;
@@ -1729,6 +1731,12 @@ InitGlobalTempRelation(Relation relation)
 		gtr_entry->stats_state =
 			gtr_stats_are_valid(gtr_entry, relation->rd_att) ?
 			GTR_STATS_VALID : GTR_STATS_STALE;
+
+	/*
+	 * All done.  If we failed before getting here, we'll try again the next
+	 * time that the relation is opened.
+	 */
+	relation->rd_gtrinit = true;
 }
 
 /*
@@ -3238,6 +3246,14 @@ DiscardGlobalTempRelations(void)
 	 * usage records from being discarded.
 	 */
 	if (gtr_entries == NULL)
+		return;
+
+	/*
+	 * During recovery, global temporary relations are read-only, and so
+	 * always empty, so there is nothing to discard (and we could not assign
+	 * new relfilenumbers).
+	 */
+	if (RecoveryInProgress())
 		return;
 
 	/*

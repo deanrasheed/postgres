@@ -903,8 +903,13 @@ BeginCopyTo(ParseState *pstate,
 							RelationGetRelationName(rel))));
 	}
 
-	/* Temporary and unlogged relations are inaccessible during recovery. */
-	if (rel != NULL && !RelationIsPermanent(rel) && RecoveryInProgress())
+	/*
+	 * Temporary and unlogged relations are inaccessible during recovery,
+	 * except for global temporary relations, which can be read (see
+	 * get_relation_info()).
+	 */
+	if (rel != NULL && !RelationIsPermanent(rel) &&
+		!RelationIsGlobalTemp(rel) && RecoveryInProgress())
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("cannot access temporary or unlogged relations during recovery")));

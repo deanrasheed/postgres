@@ -4222,6 +4222,16 @@ heap_truncate_check_FKs(List *relations, bool tempTables)
 		{
 			Oid			relid2 = lfirst_oid(cell2);
 
+			/*
+			 * When truncating ON COMMIT DELETE ROWS tables, a dependent table
+			 * that is also ON COMMIT DELETE ROWS is OK, even if it's not in
+			 * the list.  A global temporary table is only in the list if this
+			 * session has data in it.
+			 */
+			if (tempTables &&
+				get_rel_oncommit(relid2) == RELONCOMMIT_DELETE_ROWS)
+				continue;
+
 			if (!list_member_oid(oids, relid2))
 			{
 				char	   *relname = get_rel_name(relid);

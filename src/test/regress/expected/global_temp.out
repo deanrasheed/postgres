@@ -1106,6 +1106,62 @@ SELECT tableoid::regclass, * FROM gtt1;
 
 DROP TABLE gtt1;
 --
+-- ON COMMIT DELETE ROWS and foreign keys
+--
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT DELETE ROWS;
+DISCARD GLOBAL TEMP;
+-- OK, even though this session has not used the referencing table since DISCARD
+INSERT INTO gtt_pk VALUES (1);
+BEGIN;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+ a 
+---
+ 1
+(1 row)
+
+COMMIT;
+SELECT * FROM gtt_pk;
+ a 
+---
+(0 rows)
+
+SELECT * FROM gtt_fk;
+ a 
+---
+(0 rows)
+
+DROP TABLE gtt_fk;
+-- Fails, regardless of whether the referencing table has been used
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT PRESERVE ROWS;
+INSERT INTO gtt_pk VALUES (1); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Table "gtt_fk" references "gtt_pk", but they do not have the same ON COMMIT setting.
+DISCARD GLOBAL TEMP;
+INSERT INTO gtt_pk VALUES (1); -- fail
+ERROR:  unsupported ON COMMIT and foreign key combination
+DETAIL:  Table "gtt_fk" references "gtt_pk", but they do not have the same ON COMMIT setting.
+DROP TABLE gtt_fk;
+-- OK for only the referencing table to be ON COMMIT DELETE ROWS
+CREATE GLOBAL TEMP TABLE gtt_pk2 (a int PRIMARY KEY);
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk2) ON COMMIT DELETE ROWS;
+INSERT INTO gtt_pk2 VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_pk2;
+ a 
+---
+ 1
+(1 row)
+
+SELECT * FROM gtt_fk;
+ a 
+---
+(0 rows)
+
+DROP TABLE gtt_fk, gtt_pk, gtt_pk2;
+--
 -- Two-phase commit is not allowed after using global temporary tables
 --
 CREATE GLOBAL TEMP TABLE gtt1 (a int);

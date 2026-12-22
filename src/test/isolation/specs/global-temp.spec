@@ -102,6 +102,15 @@ permutation ins1 b2 ins2 sp2 disc2 sel2 rsp2 sel1 sel2 r2 sel1 sel2
 # ON COMMIT DELETE ROWS deletes only the committing session's rows
 permutation b1 b2 insd1 insd2 seld1 seld2 c1 seld1 seld2 c2 seld1 seld2
 
+# A session that has used an ON COMMIT DELETE ROWS table, but has nothing in it
+# to delete, isn't blocked at commit by another session dropping it.  This
+# includes the case where it only has dead rows from an aborted transaction,
+# which are removed by the next transaction to use a temporary table, if it
+# can lock the table without waiting.
+permutation insd1 b2 dropd2 ins1 c2 sel1 used1
+permutation insd1 b1 insd1 r1 b2 dropd2 ins1 c2 sel1 used1
+permutation insd1 b1 insd1 r1 b2 dropd2 ins1 r2 used1 sel1 used1
+
 # DISCARD only affects this session, and doesn't block or wait for other
 # sessions using the same tables
 permutation ins1 ins2 disc2 sel1 sel2 used2 ins2 disc1 sel1 sel2 used1

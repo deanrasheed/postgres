@@ -601,6 +601,37 @@ SELECT tableoid::regclass, * FROM gtt1;
 DROP TABLE gtt1;
 
 --
+-- ON COMMIT DELETE ROWS and foreign keys
+--
+CREATE GLOBAL TEMP TABLE gtt_pk (a int PRIMARY KEY) ON COMMIT DELETE ROWS;
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT DELETE ROWS;
+DISCARD GLOBAL TEMP;
+-- OK, even though this session has not used the referencing table since DISCARD
+INSERT INTO gtt_pk VALUES (1);
+BEGIN;
+INSERT INTO gtt_pk VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_fk;
+COMMIT;
+SELECT * FROM gtt_pk;
+SELECT * FROM gtt_fk;
+DROP TABLE gtt_fk;
+-- Fails, regardless of whether the referencing table has been used
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk) ON COMMIT PRESERVE ROWS;
+INSERT INTO gtt_pk VALUES (1); -- fail
+DISCARD GLOBAL TEMP;
+INSERT INTO gtt_pk VALUES (1); -- fail
+DROP TABLE gtt_fk;
+-- OK for only the referencing table to be ON COMMIT DELETE ROWS
+CREATE GLOBAL TEMP TABLE gtt_pk2 (a int PRIMARY KEY);
+CREATE GLOBAL TEMP TABLE gtt_fk (a int REFERENCES gtt_pk2) ON COMMIT DELETE ROWS;
+INSERT INTO gtt_pk2 VALUES (1);
+INSERT INTO gtt_fk VALUES (1);
+SELECT * FROM gtt_pk2;
+SELECT * FROM gtt_fk;
+DROP TABLE gtt_fk, gtt_pk, gtt_pk2;
+
+--
 -- Two-phase commit is not allowed after using global temporary tables
 --
 CREATE GLOBAL TEMP TABLE gtt1 (a int);

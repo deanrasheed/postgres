@@ -90,20 +90,17 @@ $result = $node_standby_1->safe_psql('postgres',
 );
 is($result, qq(1), 'check recovery state on standby 1');
 
-# Global temporary table should be inaccessible on standbys
-my ($ret, $stdout, $stderr) = $node_standby_1->psql(
-	'postgres', 'SELECT count(*) FROM gtt');
-like(
-	$stderr,
-	qr/ERROR:  cannot access temporary or unlogged relations during recovery/,
-	"Accessing GTT fails on standby 1");
+# Global temporary table should be empty on standbys (see also
+# 062_global_temp.pl)
+$result =
+  $node_standby_1->safe_psql('postgres', 'SELECT count(*) FROM gtt');
+is($result, qq(0), 'GTT is empty on standby 1');
 
-($ret, $stdout, $stderr) = $node_standby_2->psql(
-	'postgres', 'SELECT count(*) FROM gtt');
-like(
-	$stderr,
-	qr/ERROR:  cannot access temporary or unlogged relations during recovery/,
-	"Accessing GTT fails on standby 2");
+$result =
+  $node_standby_2->safe_psql('postgres', 'SELECT count(*) FROM gtt');
+is($result, qq(0), 'GTT is empty on standby 2');
+
+my ($ret, $stdout, $stderr);
 
 # Likewise, but for a sequence
 $node_primary->safe_psql('postgres', q{

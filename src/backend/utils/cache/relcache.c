@@ -2187,12 +2187,11 @@ RelationIdGetRelation(Oid relationId)
 			RelationRebuildRelation(rd);
 
 			/*
-			 * If it's a global temporary relation, make sure it has been
-			 * initialized for use in this backend (a prior initialization
-			 * might have been rolled back).
+			 * If it's a global temporary relation, it needs to be initialized
+			 * again below (a prior initialization might have been rolled
+			 * back).
 			 */
-			if (RelationIsGlobalTemp(rd))
-				InitGlobalTempRelation(rd);
+			rd->rd_gtrinit = false;
 
 			/*
 			 * Normally entries need to be valid here, but before the relcache
@@ -2204,6 +2203,15 @@ RelationIdGetRelation(Oid relationId)
 			Assert(rd->rd_isvalid ||
 				   (rd->rd_isnailed && !criticalRelcachesBuilt));
 		}
+
+		/*
+		 * If it's a global temporary relation, make sure it has been
+		 * initialized for use in this backend.  Even if the entry was already
+		 * valid, that might not have been done yet, if a previous attempt
+		 * failed, or was skipped because we were in parallel mode.
+		 */
+		if (RelationIsGlobalTemp(rd) && !rd->rd_gtrinit)
+			InitGlobalTempRelation(rd);
 		return rd;
 	}
 
@@ -3768,6 +3776,8 @@ RelationBuildLocalRelation(const char *relname,
 
 	/* set up persistence and relcache fields dependent on it */
 	rel->rd_rel->relpersistence = relpersistence;
+	/* the caller is responsible for initializing a new global temp rel */
+	rel->rd_gtrinit = (relpersistence == RELPERSISTENCE_GLOBAL_TEMP);
 	switch (relpersistence)
 	{
 		case RELPERSISTENCE_UNLOGGED:

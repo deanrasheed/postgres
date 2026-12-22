@@ -21228,6 +21228,37 @@ remove_on_commit_action(Oid relid)
 }
 
 /*
+ * Does an ON COMMIT DELETE ROWS table need to be truncated at commit?
+ *
+ * We always truncate local temporary tables, but another session might be
+ * dropping or altering a global temporary table.  Don't let that block or
+ * break our commit, unless we have something to delete.
+ */
+static bool
+on_commit_truncate_needed(Oid relid)
+{
+	/* Local temporary tables have no session-local information */
+	if (GetGlobalTempRelationInfo(relid) == NULL)
+		return true;
+
+	/* Nothing to do if this session's copy of the table is empty */
+	if (!GlobalTempRelationHasData(relid))
+		return false;
+
+	/* If this transaction added rows, it still holds a lock on the table */
+	if (CheckRelationOidLockedByMe(relid, RowExclusiveLock, true))
+		return true;
+
+	/*
+	 * Otherwise, it can only contain dead rows from an aborted transaction.
+	 * Remove them if we can do so without waiting.  If not, they are harmless
+	 * and can be left for a later transaction to remove.
+	 */
+	return ConditionalLockRelationOid(relid, RowExclusiveLock) &&
+		SearchSysCacheExists1(RELOID, ObjectIdGetDatum(relid));
+}
+
+/*
  * Perform ON COMMIT actions.
  *
  * This is invoked just before actually committing, since it's possible
@@ -21261,7 +21292,8 @@ PreCommit_on_commit_actions(void)
 				 * relations, we can skip truncating ON COMMIT DELETE ROWS
 				 * tables, as they must still be empty.
 				 */
-				if ((MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE))
+				if ((MyXactFlags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) &&
+					on_commit_truncate_needed(oc->relid))
 					oids_to_truncate = lappend_oid(oids_to_truncate, oc->relid);
 				break;
 			case ONCOMMIT_DROP:

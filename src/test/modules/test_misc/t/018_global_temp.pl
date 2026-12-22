@@ -161,5 +161,55 @@ is($session->query_safe(q(SELECT count(*) FROM gtt;)),
 	'0', 'session can still use its table');
 $session->quit;
 
+# A table that is first opened while its session is in parallel mode cannot be
+# initialized then, but must be when it is next used.  Here, it is opened by
+# pg_relation_size(), which is run by the leader, above the Gather node.
+$node->safe_psql('postgres',
+	q(INSERT INTO perm SELECT generate_series(1, 1000);));
+my $parallel_query = q(SELECT sum(a), pg_relation_size('gtt') FROM perm);
+my $parallel_settings = q(
+SET parallel_setup_cost = 0;
+SET parallel_tuple_cost = 0;
+SET min_parallel_table_scan_size = 0;
+SET max_parallel_workers_per_gather = 2;
+);
+like(
+	$node->safe_psql(
+		'postgres', "$parallel_settings EXPLAIN (COSTS OFF) $parallel_query;"),
+	qr/Gather/,
+	'query uses a parallel plan');
+is( $node->safe_psql(
+		'postgres', qq(
+$parallel_settings
+$parallel_query;
+INSERT INTO gtt VALUES (1, 'x');
+SELECT * FROM gtt WHERE a = 1;)),
+	"500500|0\n1|x",
+	'table first opened in parallel mode is usable afterwards');
+
+# If initializing a table fails, it must be retried the next time that the
+# table is used.  Make it fail by moving the table's tablespace out of the way.
+my $ts_dir = PostgreSQL::Test::Utils::tempdir . '/ts';
+mkdir $ts_dir or die "could not create $ts_dir: $!";
+$node->safe_psql('postgres',
+	qq(CREATE TABLESPACE regress_global_temp_ts LOCATION '$ts_dir';));
+$node->safe_psql('postgres',
+	q(CREATE GLOBAL TEMP TABLE gtt_ts (a int PRIMARY KEY) TABLESPACE regress_global_temp_ts;)
+);
+$session = $node->background_psql('postgres', on_error_stop => 0);
+rename($ts_dir, "$ts_dir.moved") or die "could not rename $ts_dir: $!";
+$session->query('SELECT * FROM gtt_ts;');
+like(
+	$session->{stderr},
+	qr/could not create directory/,
+	'initialization fails without tablespace directory');
+$session->{stderr} = '';
+rename("$ts_dir.moved", $ts_dir) or die "could not rename $ts_dir.moved: $!";
+is( $session->query_safe(
+		'INSERT INTO gtt_ts VALUES (1); SELECT * FROM gtt_ts;'),
+	'1',
+	'table is usable after failed initialization');
+$session->quit;
+
 $node->stop;
 done_testing();

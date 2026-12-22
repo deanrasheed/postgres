@@ -241,6 +241,85 @@ key|val
 (0 rows)
 
 
+starting permutation: insd1 b2 dropd2 ins1 c2 sel1 used1
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step b2: BEGIN;
+step dropd2: DROP TABLE gtt_delete;
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+
+starting permutation: insd1 b1 insd1 r1 b2 dropd2 ins1 c2 sel1 used1
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step b1: BEGIN;
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step r1: ROLLBACK;
+step b2: BEGIN;
+step dropd2: DROP TABLE gtt_delete;
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step c2: COMMIT;
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel     |has_data
+--------+--------
+gtt     |t       
+gtt_pkey|t       
+(2 rows)
+
+
+starting permutation: insd1 b1 insd1 r1 b2 dropd2 ins1 r2 used1 sel1 used1
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step b1: BEGIN;
+step insd1: INSERT INTO gtt_delete VALUES (1, 's1');
+step r1: ROLLBACK;
+step b2: BEGIN;
+step dropd2: DROP TABLE gtt_delete;
+step ins1: INSERT INTO gtt VALUES (1, 's1');
+step r2: ROLLBACK;
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel                        |has_data
+---------------------------+--------
+gtt                        |t       
+gtt_delete                 |t       
+gtt_pkey                   |t       
+pg_toast.pg_toast_NNN      |f       
+pg_toast.pg_toast_NNN_index|t       
+(5 rows)
+
+step sel1: SELECT * FROM gtt;
+key|val
+---+---
+  1|s1 
+(1 row)
+
+step used1: SELECT * FROM gtt_used ORDER BY rel;
+rel                        |has_data
+---------------------------+--------
+gtt                        |t       
+gtt_delete                 |f       
+gtt_pkey                   |t       
+pg_toast.pg_toast_NNN      |f       
+pg_toast.pg_toast_NNN_index|t       
+(5 rows)
+
+
 starting permutation: ins1 ins2 disc2 sel1 sel2 used2 ins2 disc1 sel1 sel2 used1
 step ins1: INSERT INTO gtt VALUES (1, 's1');
 step ins2: INSERT INTO gtt VALUES (1, 's2');
