@@ -993,6 +993,54 @@ gtr_fixup_relfrozenxids(GtrEntry *gtr_entry, bool transactional)
 }
 
 /*
+ * gtr_update_global_temp_frozen_xids
+ *
+ *	Update this backend's gtt_frozenxid and gtt_minmxid values, setting them
+ *	to the minimum relfrozenxid and relminmxid values over all global
+ *	temporary tables that we have data in.
+ */
+static void
+gtr_update_global_temp_frozen_xids(void)
+{
+	TransactionId min_relfrozenxid = InvalidTransactionId;
+	MultiXactId min_relminmxid = InvalidMultiXactId;
+
+	if (gtr_entries)
+	{
+		HASH_SEQ_STATUS status;
+		GtrEntry   *gtr_entry;
+
+		/* Scan all entries for the new minimum xid values */
+		hash_seq_init(&status, gtr_entries);
+		while ((gtr_entry = hash_seq_search(&status)) != NULL)
+		{
+			TransactionId relfrozenxid = gtr_entry->history.info.relfrozenxid;
+			MultiXactId relminmxid = gtr_entry->history.info.relminmxid;
+
+			/* Ignore relations that don't hold unfrozen XIDs */
+			if (!TransactionIdIsValid(relfrozenxid) ||
+				!MultiXactIdIsValid(relminmxid))
+				continue;
+
+			/* Update the minimum xid values */
+			Assert(TransactionIdIsNormal(relfrozenxid));
+
+			if (!TransactionIdIsValid(min_relfrozenxid) ||
+				TransactionIdPrecedes(relfrozenxid, min_relfrozenxid))
+				min_relfrozenxid = relfrozenxid;
+
+			if (!MultiXactIdIsValid(min_relminmxid) ||
+				MultiXactIdPrecedes(relminmxid, min_relminmxid))
+				min_relminmxid = relminmxid;
+		}
+	}
+
+	/* Store the new minimum values in our PGPROC struct */
+	MyProc->gtt_frozenxid = min_relfrozenxid;
+	MyProc->gtt_minmxid = min_relminmxid;
+}
+
+/*
  * gtr_remove_entry
  *
  *	Remove a GtrEntry that is no longer needed from the hash table, taking
@@ -1227,51 +1275,445 @@ AtEOSubXact_CleanupGtrEntry(GtrEntry *gtr_entry, bool isCommit,
 }
 
 /*
- * gtr_update_global_temp_frozen_xids
+ * gtr_relation_uses_storage
  *
- *	Update this backend's gtt_frozenxid and gtt_minmxid values, setting them
- *	to the minimum relfrozenxid and relminmxid values over all global
- *	temporary tables that we have data in.
+ *	Test whether a global temporary relation might currently be using the
+ *	specified storage in this session.  If we don't know about the relation,
+ *	assume that it is.
+ */
+static bool
+gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator)
+{
+	GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
+	RelFileLocator current_rlocator;
+
+	if (gtr_entry == NULL)
+		return true;
+
+	gtr_entry_get_locator(gtr_entry, &current_rlocator);
+
+	return RelFileLocatorEquals(current_rlocator, rlocator);
+}
+
+/*
+ * gtr_forget_stale_storage
+ *
+ *	If the storage that a relation is about to use was created by this session
+ *	for a relation that has since been dropped by another session, delete it.
+ *	Does nothing if there is no such storage.
+ *
+ *	This happens if another session's ALTER TABLE recreated an index, giving
+ *	the new index the same relfilenode as the old one.  Normally,
+ *	ProcessInvalidatedGlobalTempRelations() will already have deleted the old
+ *	index's storage, but we get here first if we were waiting for a lock on
+ *	the table when the other session committed.
+ *
+ *	As there, this is done non-transactionally, since the old relation was
+ *	dropped by a committed transaction.  The old relation's GtrEntry is left
+ *	for ProcessInvalidatedGlobalTempRelations() to deal with.
  */
 static void
-gtr_update_global_temp_frozen_xids(void)
+gtr_forget_stale_storage(Relation relation)
 {
-	TransactionId min_relfrozenxid = InvalidTransactionId;
-	MultiXactId min_relminmxid = InvalidMultiXactId;
+	RelFileLocator rlocator = relation->rd_locator;
+	GtrStorageEntry *storage_entry = FIND_STORAGE_ENTRY(rlocator);
+	GtrEntry   *owner_entry;
+	SMgrRelation srel;
 
-	if (gtr_entries)
+	if (storage_entry == NULL ||
+		storage_entry->owner.relid == RelationGetRelid(relation) ||
+		storage_entry->dropped_subid != InvalidSubTransactionId)
+		return;
+
+	/* Ignore relations dropped by us, since that might be rolled back */
+	owner_entry = FIND_GTR_ENTRY(storage_entry->owner.relid);
+	if (owner_entry == NULL ||
+		owner_entry->dropped_subid != InvalidSubTransactionId ||
+		SearchSysCacheExists1(RELOID,
+							  ObjectIdGetDatum(storage_entry->owner.relid)))
+		return;
+
+	srel = smgropen(rlocator, relation->rd_backend);
+	smgrdounlinkall(&srel, 1, false);
+	smgrclose(srel);
+
+	/* If it was created in this transaction, there's nothing left to undo */
+	RelationPreserveStorage(rlocator, false);
+
+	(void) hash_search(gtr_storage, &rlocator, HASH_REMOVE, NULL);
+}
+
+/*
+ * gtr_find_heap_storage
+ *
+ *	Find the storage entry for a global temporary table's current storage in
+ *	this session, without opening the table.  Returns NULL if the table has no
+ *	storage, because it hasn't been initialized in this session.
+ */
+static GtrStorageEntry *
+gtr_find_heap_storage(Oid heapId)
+{
+	GtrEntry   *heap_entry = FIND_GTR_ENTRY(heapId);
+	RelFileLocator rlocator;
+
+	if (heap_entry == NULL ||
+		heap_entry->dropped_subid != InvalidSubTransactionId ||
+		!RELKIND_HAS_STORAGE(heap_entry->relkind))
+		return NULL;
+
+	gtr_entry_get_locator(heap_entry, &rlocator);
+
+	return FIND_STORAGE_ENTRY(rlocator);
+}
+
+/*
+ * gtr_heap_has_data
+ *
+ *	Test whether a global temporary table currently has non-empty storage in
+ *	this session, without opening it.  A table that hasn't been initialized
+ *	in this session has no storage, and so no data.
+ */
+static bool
+gtr_heap_has_data(Oid heapId)
+{
+	GtrStorageEntry *heap_storage = gtr_find_heap_storage(heapId);
+
+	return (heap_storage != NULL && heap_storage->is_nonempty);
+}
+
+/*
+ * gtr_tie_index_to_heap_storage
+ *
+ *	Having just initialized an index, make its new storage last for as long as
+ *	its table's current storage.
+ *
+ *	If the table was initialized before the index, in an outer subtransaction
+ *	or an earlier transaction, then its storage will survive a rollback of the
+ *	current (sub)transaction.  If the index's storage did not survive too, the
+ *	index would have to be reinitialized the next time it was opened, by which
+ *	time the table might not be empty, even though it was when the index was
+ *	first initialized (at the very least, it might contain dead tuples from
+ *	the rolled-back (sub)transaction).  The index would then be marked as
+ *	invalid, and it would no longer enforce uniqueness.
+ *
+ *	So we make it look as though the index was initialized at the same time as
+ *	the table's storage was created.  That's OK, because the index matches the
+ *	table's storage: either the table was empty, in which case the index is
+ *	valid, and any entries later added to it by a (sub)transaction that rolls
+ *	back are harmless, as they would be for any other index, or the table was
+ *	not empty, in which case the index is invalid until it is rebuilt.
+ *
+ *	If the table has not been initialized yet, there is nothing to do, since
+ *	then its storage cannot outlive the index's.
+ */
+static void
+gtr_tie_index_to_heap_storage(Relation indexRelation, bool new_entry)
+{
+	GtrStorageEntry *heap_storage;
+	GtrStorageEntry *index_storage;
+	SubTransactionId subid;
+
+	heap_storage = gtr_find_heap_storage(indexRelation->rd_index->indrelid);
+	if (heap_storage == NULL)
+		return;
+
+	index_storage = FIND_STORAGE_ENTRY(indexRelation->rd_locator);
+	Assert(index_storage != NULL);
+
+	/* Update the physical storage's pending deletion, and our record of it */
+	RelationMatchStorageLifetime(indexRelation->rd_locator,
+								 heap_storage->rlocator);
+	subid = heap_storage->created_subid;
+	index_storage->created_subid = subid;
+
+	/*
+	 * If the index is new to us, its entry must last for as long as its
+	 * storage.  Otherwise, leave the entry alone, since it already existed
+	 * when the table's storage was created (e.g., by reopening the table
+	 * after a DISCARD).
+	 */
+	if (new_entry)
 	{
-		HASH_SEQ_STATUS status;
-		GtrEntry   *gtr_entry;
+		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(RelationGetRelid(indexRelation));
 
-		/* Scan all entries for the new minimum xid values */
-		hash_seq_init(&status, gtr_entries);
-		while ((gtr_entry = hash_seq_search(&status)) != NULL)
+		Assert(gtr_entry != NULL && gtr_entry->history.prev == NULL);
+		gtr_entry->created_subid = subid;
+		gtr_entry->history.subid = subid;
+	}
+}
+
+/*
+ * gtr_any_leaf_index_invalid
+ *
+ *	Test whether any leaf index under a global temporary partitioned index is
+ *	invalid in this session.  A leaf index that hasn't been initialized in this
+ *	session yet will be marked invalid when it is, if its table has data (see
+ *	InitGlobalTempRelation), so treat that as invalid too.
+ */
+static bool
+gtr_any_leaf_index_invalid(Oid indexId)
+{
+	List	   *children = find_all_inheritors(indexId, NoLock, NULL);
+	bool		result = false;
+
+	foreach_oid(childId, children)
+	{
+		GtrInfo    *gtr_info;
+
+		if (get_rel_relkind(childId) != RELKIND_INDEX)
+			continue;
+
+		gtr_info = GetGlobalTempRelationInfo(childId);
+		if (gtr_info != NULL)
 		{
-			TransactionId relfrozenxid = gtr_entry->history.info.relfrozenxid;
-			MultiXactId relminmxid = gtr_entry->history.info.relminmxid;
+			if (!gtr_info->indisvalid)
+			{
+				result = true;
+				break;
+			}
+			continue;
+		}
 
-			/* Ignore relations that don't hold unfrozen XIDs */
-			if (!TransactionIdIsValid(relfrozenxid) ||
-				!MultiXactIdIsValid(relminmxid))
-				continue;
-
-			/* Update the minimum xid values */
-			Assert(TransactionIdIsNormal(relfrozenxid));
-
-			if (!TransactionIdIsValid(min_relfrozenxid) ||
-				TransactionIdPrecedes(relfrozenxid, min_relfrozenxid))
-				min_relfrozenxid = relfrozenxid;
-
-			if (!MultiXactIdIsValid(min_relminmxid) ||
-				MultiXactIdPrecedes(relminmxid, min_relminmxid))
-				min_relminmxid = relminmxid;
+		if (gtr_heap_has_data(IndexGetRelation(childId, false)))
+		{
+			result = true;
+			break;
 		}
 	}
+	list_free(children);
 
-	/* Store the new minimum values in our PGPROC struct */
-	MyProc->gtt_frozenxid = min_relfrozenxid;
-	MyProc->gtt_minmxid = min_relminmxid;
+	return result;
+}
+
+/*
+ * gtr_stats_are_valid
+ *
+ *	Test whether this session's column statistics for a global temporary
+ *	relation (if any) are still valid.
+ *
+ *	When a session stores column statistics for a global temporary relation,
+ *	it records the relation's number of attributes, and the attribute version
+ *	of the last of those attributes (see SetGlobalTempRelationStatsVersion()).
+ *	Altering the type of a column increases the version of that attribute and
+ *	all following attributes (see README.attver.md), so if the version of
+ *	that attribute changes, the type of one or more of the columns that the
+ *	statistics might describe has changed.  The statistics might then be of
+ *	the wrong type, so none of them may be used.  Adding columns does not
+ *	change the versions of existing attributes, so it doesn't invalidate the
+ *	statistics.
+ *
+ *	The current attribute version is taken from tupdesc, if provided,
+ *	otherwise it is looked up in the syscache.
+ */
+static bool
+gtr_stats_are_valid(GtrEntry *gtr_entry, TupleDesc tupdesc)
+{
+	GtrInfo    *gtr_info = &gtr_entry->history.info;
+	AttrNumber	natts = gtr_info->stats_natts;
+	XLogRecPtr	attversion;
+
+	/* No statistics stored */
+	if (natts == 0)
+		return true;
+
+	if (tupdesc != NULL)
+	{
+		if (tupdesc->natts < natts)
+			return false;
+		attversion = TupleDescAttr(tupdesc, natts - 1)->attversion;
+	}
+	else
+	{
+		HeapTuple	tuple;
+
+		tuple = SearchSysCache2(ATTNUM,
+								ObjectIdGetDatum(gtr_entry->relid),
+								Int16GetDatum(natts));
+		if (!HeapTupleIsValid(tuple))
+			return false;
+		attversion = ((Form_pg_attribute) GETSTRUCT(tuple))->attversion;
+		ReleaseSysCache(tuple);
+	}
+
+	return attversion == gtr_info->stats_attversion;
+}
+
+/*
+ * gtr_delete_column_statistics
+ *
+ *	Delete all of this session's column statistics for the specified global
+ *	temporary relations from pg_global_temp_statistic.  Returns true if any
+ *	rows were deleted.  This is transactional.
+ *
+ *	A session that has never used pg_global_temp_statistic has no rows to
+ *	delete, so we skip opening it in that case.  Otherwise, opening it would
+ *	needlessly create local storage for it.
+ */
+static bool
+gtr_delete_column_statistics(List *relids)
+{
+	Oid			statrelid = GlobalTempStatisticRelationId;
+	bool		tuples_deleted = false;
+	Relation	statrel;
+
+	if (FIND_GTR_ENTRY(statrelid) == NULL)
+		return false;
+
+	statrel = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
+
+	foreach_oid(relid, relids)
+	{
+		ScanKeyData key[1];
+		SysScanDesc scan;
+		HeapTuple	tuple;
+
+		ScanKeyInit(&key[0],
+					Anum_pg_global_temp_statistic_starelid,
+					BTEqualStrategyNumber, F_OIDEQ,
+					ObjectIdGetDatum(relid));
+
+		scan = systable_beginscan(statrel,
+								  GlobalTempStatisticRelidAttnumInhIndexId,
+								  true, NULL, 1, key);
+
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			CatalogTupleDelete(statrel, &tuple->t_self);
+			tuples_deleted = true;
+		}
+
+		systable_endscan(scan);
+	}
+
+	table_close(statrel, RowExclusiveLock);
+
+	return tuples_deleted;
+}
+
+/*
+ * gtr_remove_dropped_statistics
+ *
+ *	Delete this session's column statistics for the relations in gtrs_dropped
+ *	from pg_global_temp_statistic, and any extended statistics data that has
+ *	been orphaned by those drops from pg_global_temp_statistic_ext_data.
+ *
+ *	When another backend drops a global temporary relation, it can only delete
+ *	its own statistics for the relation, so every other session that has
+ *	statistics for it must delete its own.  Otherwise, those rows would be
+ *	left behind, and might be mistaken for statistics on a new relation that
+ *	reuses the OID.
+ */
+static void
+gtr_remove_dropped_statistics(void)
+{
+	Oid			extdatarelid = GlobalTempStatisticExtDataRelationId;
+	int			orig_xact_flags = MyXactFlags;
+	bool		tuples_deleted;
+
+	tuples_deleted = gtr_delete_column_statistics(gtrs_dropped);
+
+	/*
+	 * pg_global_temp_statistic_ext_data has no column referring back to the
+	 * relation, so we can't look up the rows for the dropped relations.
+	 * Instead, scan the whole catalog, and delete any rows whose statistics
+	 * object no longer exists.  This is not as expensive as it might seem,
+	 * since this catalog only holds rows for statistics objects on global
+	 * temporary tables that this session has analyzed.  This also tidies up
+	 * rows for statistics objects dropped by other sessions (since another
+	 * session cannot delete this session's rows), whether or not they were on
+	 * one of the dropped relations.  The same applies to statistics objects
+	 * that another session rebuilt with a new OID, as part of changing the
+	 * type of a column.
+	 */
+	if (FIND_GTR_ENTRY(extdatarelid) != NULL)
+	{
+		Relation	statrel;
+		SysScanDesc scan;
+		HeapTuple	tuple;
+
+		statrel = table_open(GlobalTempStatisticExtDataRelationId,
+							 RowExclusiveLock);
+
+		scan = systable_beginscan(statrel, InvalidOid, false, NULL, 0, NULL);
+
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			/* pg_global_temp_statistic_ext_data matches pg_statistic_ext_data */
+			Form_pg_statistic_ext_data form;
+
+			form = (Form_pg_statistic_ext_data) GETSTRUCT(tuple);
+
+			if (!SearchSysCacheExists1(STATEXTOID,
+									   ObjectIdGetDatum(form->stxoid)))
+			{
+				CatalogTupleDelete(statrel, &tuple->t_self);
+				tuples_deleted = true;
+			}
+		}
+
+		systable_endscan(scan);
+
+		table_close(statrel, RowExclusiveLock);
+	}
+
+	/* If we deleted anything, make the changes visible */
+	if (tuples_deleted)
+		CommandCounterIncrement();
+
+	/*
+	 * Opening the catalogs above marks the transaction as having accessed a
+	 * temporary relation.  Undo that, if it wasn't already set on entry,
+	 * otherwise PREPARE TRANSACTION would fail for this transaction, even if
+	 * the user hadn't accessed any temporary relations.
+	 */
+	if ((orig_xact_flags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) == 0)
+		MyXactFlags &= ~XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
+}
+
+/*
+ * gtr_remove_stale_statistics
+ *
+ *	Delete this session's stale column statistics for the specified global
+ *	temporary relations, and forget their recorded statistics versions.
+ *
+ *	This is transactional, and so may be undone by a (sub)rollback, in which
+ *	case the recorded statistics versions are also restored, and the
+ *	relations are queued to be rechecked (see gtr_info_restored()).  Until
+ *	then, the stale statistics are ignored (see
+ *	GlobalTempRelationStatsAreValid()).
+ *
+ *	This is skipped in parallel mode, where we cannot write to the catalogs.
+ *	The stale statistics are then left in place, and ignored, until the
+ *	relation is next analyzed or dropped.
+ */
+static void
+gtr_remove_stale_statistics(List *relids)
+{
+	int			orig_xact_flags = MyXactFlags;
+
+	if (IsInParallelMode())
+		return;
+
+	if (gtr_delete_column_statistics(relids))
+		CommandCounterIncrement();
+
+	foreach_oid(relid, relids)
+	{
+		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
+		GtrInfo    *gtr_info;
+
+		if (gtr_entry == NULL)
+			continue;
+
+		gtr_info = gtr_get_info_for_update(gtr_entry);
+		gtr_info->stats_natts = 0;
+		gtr_info->stats_attversion = InvalidXLogRecPtr;
+		gtr_entry->stats_state = GTR_STATS_VALID;
+	}
+
+	/* See gtr_remove_dropped_statistics() */
+	if ((orig_xact_flags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) == 0)
+		MyXactFlags &= ~XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
 }
 
 /*
@@ -1472,18 +1914,6 @@ TransferGlobalTempRelationStorage(RelFileLocator rlocator, Oid newRelid)
 	/* Flag the storage for eoxact cleanup */
 	EOXactStorageListAdd(rlocator);
 }
-
-static bool gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator);
-static void gtr_forget_stale_storage(Relation relation);
-static GtrStorageEntry *gtr_find_heap_storage(Oid heapId);
-static bool gtr_heap_has_data(Oid heapId);
-static void gtr_tie_index_to_heap_storage(Relation indexRelation,
-										  bool new_entry);
-static bool gtr_any_leaf_index_invalid(Oid indexId);
-static bool gtr_stats_are_valid(GtrEntry *gtr_entry, TupleDesc tupdesc);
-static bool gtr_delete_column_statistics(List *relids);
-static void gtr_remove_dropped_statistics(void);
-static void gtr_remove_stale_statistics(List *relids);
 
 /*
  * InitGlobalTempRelation
@@ -1756,217 +2186,6 @@ GlobalTempIndexValidityChanged(Oid indexId)
 		CacheInvalidateRelcacheByRelid(ancestorId);
 
 	list_free(ancestors);
-}
-
-/*
- * gtr_relation_uses_storage
- *
- *	Test whether a global temporary relation might currently be using the
- *	specified storage in this session.  If we don't know about the relation,
- *	assume that it is.
- */
-static bool
-gtr_relation_uses_storage(Oid relid, RelFileLocator rlocator)
-{
-	GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
-	RelFileLocator current_rlocator;
-
-	if (gtr_entry == NULL)
-		return true;
-
-	gtr_entry_get_locator(gtr_entry, &current_rlocator);
-
-	return RelFileLocatorEquals(current_rlocator, rlocator);
-}
-
-/*
- * gtr_forget_stale_storage
- *
- *	If the storage that a relation is about to use was created by this session
- *	for a relation that has since been dropped by another session, delete it.
- *	Does nothing if there is no such storage.
- *
- *	This happens if another session's ALTER TABLE recreated an index, giving
- *	the new index the same relfilenode as the old one.  Normally,
- *	ProcessInvalidatedGlobalTempRelations() will already have deleted the old
- *	index's storage, but we get here first if we were waiting for a lock on
- *	the table when the other session committed.
- *
- *	As there, this is done non-transactionally, since the old relation was
- *	dropped by a committed transaction.  The old relation's GtrEntry is left
- *	for ProcessInvalidatedGlobalTempRelations() to deal with.
- */
-static void
-gtr_forget_stale_storage(Relation relation)
-{
-	RelFileLocator rlocator = relation->rd_locator;
-	GtrStorageEntry *storage_entry = FIND_STORAGE_ENTRY(rlocator);
-	GtrEntry   *owner_entry;
-	SMgrRelation srel;
-
-	if (storage_entry == NULL ||
-		storage_entry->owner.relid == RelationGetRelid(relation) ||
-		storage_entry->dropped_subid != InvalidSubTransactionId)
-		return;
-
-	/* Ignore relations dropped by us, since that might be rolled back */
-	owner_entry = FIND_GTR_ENTRY(storage_entry->owner.relid);
-	if (owner_entry == NULL ||
-		owner_entry->dropped_subid != InvalidSubTransactionId ||
-		SearchSysCacheExists1(RELOID,
-							  ObjectIdGetDatum(storage_entry->owner.relid)))
-		return;
-
-	srel = smgropen(rlocator, relation->rd_backend);
-	smgrdounlinkall(&srel, 1, false);
-	smgrclose(srel);
-
-	/* If it was created in this transaction, there's nothing left to undo */
-	RelationPreserveStorage(rlocator, false);
-
-	(void) hash_search(gtr_storage, &rlocator, HASH_REMOVE, NULL);
-}
-
-/*
- * gtr_find_heap_storage
- *
- *	Find the storage entry for a global temporary table's current storage in
- *	this session, without opening the table.  Returns NULL if the table has no
- *	storage, because it hasn't been initialized in this session.
- */
-static GtrStorageEntry *
-gtr_find_heap_storage(Oid heapId)
-{
-	GtrEntry   *heap_entry = FIND_GTR_ENTRY(heapId);
-	RelFileLocator rlocator;
-
-	if (heap_entry == NULL ||
-		heap_entry->dropped_subid != InvalidSubTransactionId ||
-		!RELKIND_HAS_STORAGE(heap_entry->relkind))
-		return NULL;
-
-	gtr_entry_get_locator(heap_entry, &rlocator);
-
-	return FIND_STORAGE_ENTRY(rlocator);
-}
-
-/*
- * gtr_heap_has_data
- *
- *	Test whether a global temporary table currently has non-empty storage in
- *	this session, without opening it.  A table that hasn't been initialized
- *	in this session has no storage, and so no data.
- */
-static bool
-gtr_heap_has_data(Oid heapId)
-{
-	GtrStorageEntry *heap_storage = gtr_find_heap_storage(heapId);
-
-	return (heap_storage != NULL && heap_storage->is_nonempty);
-}
-
-/*
- * gtr_tie_index_to_heap_storage
- *
- *	Having just initialized an index, make its new storage last for as long as
- *	its table's current storage.
- *
- *	If the table was initialized before the index, in an outer subtransaction
- *	or an earlier transaction, then its storage will survive a rollback of the
- *	current (sub)transaction.  If the index's storage did not survive too, the
- *	index would have to be reinitialized the next time it was opened, by which
- *	time the table might not be empty, even though it was when the index was
- *	first initialized (at the very least, it might contain dead tuples from
- *	the rolled-back (sub)transaction).  The index would then be marked as
- *	invalid, and it would no longer enforce uniqueness.
- *
- *	So we make it look as though the index was initialized at the same time as
- *	the table's storage was created.  That's OK, because the index matches the
- *	table's storage: either the table was empty, in which case the index is
- *	valid, and any entries later added to it by a (sub)transaction that rolls
- *	back are harmless, as they would be for any other index, or the table was
- *	not empty, in which case the index is invalid until it is rebuilt.
- *
- *	If the table has not been initialized yet, there is nothing to do, since
- *	then its storage cannot outlive the index's.
- */
-static void
-gtr_tie_index_to_heap_storage(Relation indexRelation, bool new_entry)
-{
-	GtrStorageEntry *heap_storage;
-	GtrStorageEntry *index_storage;
-	SubTransactionId subid;
-
-	heap_storage = gtr_find_heap_storage(indexRelation->rd_index->indrelid);
-	if (heap_storage == NULL)
-		return;
-
-	index_storage = FIND_STORAGE_ENTRY(indexRelation->rd_locator);
-	Assert(index_storage != NULL);
-
-	/* Update the physical storage's pending deletion, and our record of it */
-	RelationMatchStorageLifetime(indexRelation->rd_locator,
-								 heap_storage->rlocator);
-	subid = heap_storage->created_subid;
-	index_storage->created_subid = subid;
-
-	/*
-	 * If the index is new to us, its entry must last for as long as its
-	 * storage.  Otherwise, leave the entry alone, since it already existed
-	 * when the table's storage was created (e.g., by reopening the table
-	 * after a DISCARD).
-	 */
-	if (new_entry)
-	{
-		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(RelationGetRelid(indexRelation));
-
-		Assert(gtr_entry != NULL && gtr_entry->history.prev == NULL);
-		gtr_entry->created_subid = subid;
-		gtr_entry->history.subid = subid;
-	}
-}
-
-/*
- * gtr_any_leaf_index_invalid
- *
- *	Test whether any leaf index under a global temporary partitioned index is
- *	invalid in this session.  A leaf index that hasn't been initialized in this
- *	session yet will be marked invalid when it is, if its table has data (see
- *	InitGlobalTempRelation), so treat that as invalid too.
- */
-static bool
-gtr_any_leaf_index_invalid(Oid indexId)
-{
-	List	   *children = find_all_inheritors(indexId, NoLock, NULL);
-	bool		result = false;
-
-	foreach_oid(childId, children)
-	{
-		GtrInfo    *gtr_info;
-
-		if (get_rel_relkind(childId) != RELKIND_INDEX)
-			continue;
-
-		gtr_info = GetGlobalTempRelationInfo(childId);
-		if (gtr_info != NULL)
-		{
-			if (!gtr_info->indisvalid)
-			{
-				result = true;
-				break;
-			}
-			continue;
-		}
-
-		if (gtr_heap_has_data(IndexGetRelation(childId, false)))
-		{
-			result = true;
-			break;
-		}
-	}
-	list_free(children);
-
-	return result;
 }
 
 /*
@@ -2337,237 +2556,6 @@ ProcessInvalidatedGlobalTempRelations(void)
 }
 
 /*
- * gtr_stats_are_valid
- *
- *	Test whether this session's column statistics for a global temporary
- *	relation (if any) are still valid.
- *
- *	When a session stores column statistics for a global temporary relation,
- *	it records the relation's number of attributes, and the attribute version
- *	of the last of those attributes (see SetGlobalTempRelationStatsVersion()).
- *	Altering the type of a column increases the version of that attribute and
- *	all following attributes (see README.attver.md), so if the version of
- *	that attribute changes, the type of one or more of the columns that the
- *	statistics might describe has changed.  The statistics might then be of
- *	the wrong type, so none of them may be used.  Adding columns does not
- *	change the versions of existing attributes, so it doesn't invalidate the
- *	statistics.
- *
- *	The current attribute version is taken from tupdesc, if provided,
- *	otherwise it is looked up in the syscache.
- */
-static bool
-gtr_stats_are_valid(GtrEntry *gtr_entry, TupleDesc tupdesc)
-{
-	GtrInfo    *gtr_info = &gtr_entry->history.info;
-	AttrNumber	natts = gtr_info->stats_natts;
-	XLogRecPtr	attversion;
-
-	/* No statistics stored */
-	if (natts == 0)
-		return true;
-
-	if (tupdesc != NULL)
-	{
-		if (tupdesc->natts < natts)
-			return false;
-		attversion = TupleDescAttr(tupdesc, natts - 1)->attversion;
-	}
-	else
-	{
-		HeapTuple	tuple;
-
-		tuple = SearchSysCache2(ATTNUM,
-								ObjectIdGetDatum(gtr_entry->relid),
-								Int16GetDatum(natts));
-		if (!HeapTupleIsValid(tuple))
-			return false;
-		attversion = ((Form_pg_attribute) GETSTRUCT(tuple))->attversion;
-		ReleaseSysCache(tuple);
-	}
-
-	return attversion == gtr_info->stats_attversion;
-}
-
-/*
- * gtr_delete_column_statistics
- *
- *	Delete all of this session's column statistics for the specified global
- *	temporary relations from pg_global_temp_statistic.  Returns true if any
- *	rows were deleted.  This is transactional.
- *
- *	A session that has never used pg_global_temp_statistic has no rows to
- *	delete, so we skip opening it in that case.  Otherwise, opening it would
- *	needlessly create local storage for it.
- */
-static bool
-gtr_delete_column_statistics(List *relids)
-{
-	Oid			statrelid = GlobalTempStatisticRelationId;
-	bool		tuples_deleted = false;
-	Relation	statrel;
-
-	if (FIND_GTR_ENTRY(statrelid) == NULL)
-		return false;
-
-	statrel = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
-
-	foreach_oid(relid, relids)
-	{
-		ScanKeyData key[1];
-		SysScanDesc scan;
-		HeapTuple	tuple;
-
-		ScanKeyInit(&key[0],
-					Anum_pg_global_temp_statistic_starelid,
-					BTEqualStrategyNumber, F_OIDEQ,
-					ObjectIdGetDatum(relid));
-
-		scan = systable_beginscan(statrel,
-								  GlobalTempStatisticRelidAttnumInhIndexId,
-								  true, NULL, 1, key);
-
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-		{
-			CatalogTupleDelete(statrel, &tuple->t_self);
-			tuples_deleted = true;
-		}
-
-		systable_endscan(scan);
-	}
-
-	table_close(statrel, RowExclusiveLock);
-
-	return tuples_deleted;
-}
-
-/*
- * gtr_remove_dropped_statistics
- *
- *	Delete this session's column statistics for the relations in gtrs_dropped
- *	from pg_global_temp_statistic, and any extended statistics data that has
- *	been orphaned by those drops from pg_global_temp_statistic_ext_data.
- *
- *	When another backend drops a global temporary relation, it can only delete
- *	its own statistics for the relation, so every other session that has
- *	statistics for it must delete its own.  Otherwise, those rows would be
- *	left behind, and might be mistaken for statistics on a new relation that
- *	reuses the OID.
- */
-static void
-gtr_remove_dropped_statistics(void)
-{
-	Oid			extdatarelid = GlobalTempStatisticExtDataRelationId;
-	int			orig_xact_flags = MyXactFlags;
-	bool		tuples_deleted;
-
-	tuples_deleted = gtr_delete_column_statistics(gtrs_dropped);
-
-	/*
-	 * pg_global_temp_statistic_ext_data has no column referring back to the
-	 * relation, so we can't look up the rows for the dropped relations.
-	 * Instead, scan the whole catalog, and delete any rows whose statistics
-	 * object no longer exists.  This is not as expensive as it might seem,
-	 * since this catalog only holds rows for statistics objects on global
-	 * temporary tables that this session has analyzed.  This also tidies up
-	 * rows for statistics objects dropped by other sessions (since another
-	 * session cannot delete this session's rows), whether or not they were on
-	 * one of the dropped relations.  The same applies to statistics objects
-	 * that another session rebuilt with a new OID, as part of changing the
-	 * type of a column.
-	 */
-	if (FIND_GTR_ENTRY(extdatarelid) != NULL)
-	{
-		Relation	statrel;
-		SysScanDesc scan;
-		HeapTuple	tuple;
-
-		statrel = table_open(GlobalTempStatisticExtDataRelationId,
-							 RowExclusiveLock);
-
-		scan = systable_beginscan(statrel, InvalidOid, false, NULL, 0, NULL);
-
-		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-		{
-			/* pg_global_temp_statistic_ext_data matches pg_statistic_ext_data */
-			Form_pg_statistic_ext_data form;
-
-			form = (Form_pg_statistic_ext_data) GETSTRUCT(tuple);
-
-			if (!SearchSysCacheExists1(STATEXTOID,
-									   ObjectIdGetDatum(form->stxoid)))
-			{
-				CatalogTupleDelete(statrel, &tuple->t_self);
-				tuples_deleted = true;
-			}
-		}
-
-		systable_endscan(scan);
-
-		table_close(statrel, RowExclusiveLock);
-	}
-
-	/* If we deleted anything, make the changes visible */
-	if (tuples_deleted)
-		CommandCounterIncrement();
-
-	/*
-	 * Opening the catalogs above marks the transaction as having accessed a
-	 * temporary relation.  Undo that, if it wasn't already set on entry,
-	 * otherwise PREPARE TRANSACTION would fail for this transaction, even if
-	 * the user hadn't accessed any temporary relations.
-	 */
-	if ((orig_xact_flags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) == 0)
-		MyXactFlags &= ~XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
-}
-
-/*
- * gtr_remove_stale_statistics
- *
- *	Delete this session's stale column statistics for the specified global
- *	temporary relations, and forget their recorded statistics versions.
- *
- *	This is transactional, and so may be undone by a (sub)rollback, in which
- *	case the recorded statistics versions are also restored, and the
- *	relations are queued to be rechecked (see gtr_info_restored()).  Until
- *	then, the stale statistics are ignored (see
- *	GlobalTempRelationStatsAreValid()).
- *
- *	This is skipped in parallel mode, where we cannot write to the catalogs.
- *	The stale statistics are then left in place, and ignored, until the
- *	relation is next analyzed or dropped.
- */
-static void
-gtr_remove_stale_statistics(List *relids)
-{
-	int			orig_xact_flags = MyXactFlags;
-
-	if (IsInParallelMode())
-		return;
-
-	if (gtr_delete_column_statistics(relids))
-		CommandCounterIncrement();
-
-	foreach_oid(relid, relids)
-	{
-		GtrEntry   *gtr_entry = FIND_GTR_ENTRY(relid);
-		GtrInfo    *gtr_info;
-
-		if (gtr_entry == NULL)
-			continue;
-
-		gtr_info = gtr_get_info_for_update(gtr_entry);
-		gtr_info->stats_natts = 0;
-		gtr_info->stats_attversion = InvalidXLogRecPtr;
-		gtr_entry->stats_state = GTR_STATS_VALID;
-	}
-
-	/* See gtr_remove_dropped_statistics() */
-	if ((orig_xact_flags & XACT_FLAGS_ACCESSEDTEMPNAMESPACE) == 0)
-		MyXactFlags &= ~XACT_FLAGS_ACCESSEDTEMPNAMESPACE;
-}
-
-/*
  * UpdateGlobalTempFrozenXids
  *
  *	Update this backend's gtt_frozenxid and gtt_minmxid values, setting them
@@ -2853,6 +2841,87 @@ GlobalTempRelationHasData(Oid relid)
 }
 
 /*
+ * OtherSessionHasGlobalTempData
+ *
+ *	Test if any other backend has data in the specified global temporary
+ *	relation.  The caller should have an exclusive lock on the relation, or
+ *	else the result could be quickly out-dated.
+ *
+ *	Note: Relations with empty physical storage are not counted as having
+ *	data.  For example, a table that has been opened, but never written to, or
+ *	a table that has been TRUNCATEd is not counted.
+ */
+bool
+OtherSessionHasGlobalTempData(Oid relid)
+{
+	GtrEntry   *gtr_entry;
+	bool		used_locally;
+	GtrSharedUsageKey usage_key;
+	GtrSharedUsageEntry *usage_entry;
+	int			usage_count;
+
+	gtr_init_usage_table();
+
+	/*
+	 * Are we counted in the shared usage table?  Note that this tests the raw
+	 * has_data flag, ignoring any pending clear, since that is what the
+	 * shared usage count reflects.
+	 */
+	gtr_entry = FIND_GTR_ENTRY(relid);
+	used_locally = (gtr_entry != NULL && gtr_entry->has_data);
+
+	/* Total usage count (including us) */
+	usage_key.dbid = MyDatabaseId;
+	usage_key.relid = relid;
+	usage_entry = dshash_find(gtr_shared_usage, &usage_key, false);
+
+	if (usage_entry)
+	{
+		usage_count = usage_entry->usage_count;
+		Assert(usage_count > 0);
+		dshash_release_lock(gtr_shared_usage, usage_entry);
+	}
+	else
+		usage_count = 0;
+
+	return used_locally ? (usage_count > 1) : (usage_count > 0);
+}
+
+/*
+ * GetAllGlobalTempRelationsWithData
+ *
+ *	Returns a list of OIDs of all global temporary relations that any backend
+ *	(including us) has data in, in the specified database (or all databases,
+ *	if dbid is InvalidOid).
+ *
+ *	Note: Relations with empty physical storage are not counted as having
+ *	data.  For example, a table that has been opened, but never written to, or
+ *	a table that has been TRUNCATEd is not counted.
+ *
+ *	Note: The result may be almost immediately out-dated.
+ */
+List *
+GetAllGlobalTempRelationsWithData(Oid dbid)
+{
+	List	   *rels_in_use = NIL;
+	dshash_seq_status status;
+	GtrSharedUsageEntry *usage_entry;
+
+	gtr_init_usage_table();
+
+	dshash_seq_init(&status, gtr_shared_usage, false);
+	while ((usage_entry = dshash_seq_next(&status)) != NULL)
+	{
+		Assert(usage_entry->usage_count > 0);
+		if (!OidIsValid(dbid) || usage_entry->key.dbid == dbid)
+			rels_in_use = lappend_oid(rels_in_use, usage_entry->key.relid);
+	}
+	dshash_seq_term(&status);
+
+	return rels_in_use;
+}
+
+/*
  * SetGlobalTempRelationStatsVersion
  *
  *	Record that this session is about to store column statistics for a global
@@ -2982,87 +3051,6 @@ GlobalTempRelationColumnTypeChanged(Oid relid, AttrNumber attnum,
 		gtr_info->stats_attversion = attversion;
 		gtr_entry->stats_state = GTR_STATS_UNKNOWN;
 	}
-}
-
-/*
- * OtherSessionHasGlobalTempData
- *
- *	Test if any other backend has data in the specified global temporary
- *	relation.  The caller should have an exclusive lock on the relation, or
- *	else the result could be quickly out-dated.
- *
- *	Note: Relations with empty physical storage are not counted as having
- *	data.  For example, a table that has been opened, but never written to, or
- *	a table that has been TRUNCATEd is not counted.
- */
-bool
-OtherSessionHasGlobalTempData(Oid relid)
-{
-	GtrEntry   *gtr_entry;
-	bool		used_locally;
-	GtrSharedUsageKey usage_key;
-	GtrSharedUsageEntry *usage_entry;
-	int			usage_count;
-
-	gtr_init_usage_table();
-
-	/*
-	 * Are we counted in the shared usage table?  Note that this tests the raw
-	 * has_data flag, ignoring any pending clear, since that is what the
-	 * shared usage count reflects.
-	 */
-	gtr_entry = FIND_GTR_ENTRY(relid);
-	used_locally = (gtr_entry != NULL && gtr_entry->has_data);
-
-	/* Total usage count (including us) */
-	usage_key.dbid = MyDatabaseId;
-	usage_key.relid = relid;
-	usage_entry = dshash_find(gtr_shared_usage, &usage_key, false);
-
-	if (usage_entry)
-	{
-		usage_count = usage_entry->usage_count;
-		Assert(usage_count > 0);
-		dshash_release_lock(gtr_shared_usage, usage_entry);
-	}
-	else
-		usage_count = 0;
-
-	return used_locally ? (usage_count > 1) : (usage_count > 0);
-}
-
-/*
- * GetAllGlobalTempRelationsWithData
- *
- *	Returns a list of OIDs of all global temporary relations that any backend
- *	(including us) has data in, in the specified database (or all databases,
- *	if dbid is InvalidOid).
- *
- *	Note: Relations with empty physical storage are not counted as having
- *	data.  For example, a table that has been opened, but never written to, or
- *	a table that has been TRUNCATEd is not counted.
- *
- *	Note: The result may be almost immediately out-dated.
- */
-List *
-GetAllGlobalTempRelationsWithData(Oid dbid)
-{
-	List	   *rels_in_use = NIL;
-	dshash_seq_status status;
-	GtrSharedUsageEntry *usage_entry;
-
-	gtr_init_usage_table();
-
-	dshash_seq_init(&status, gtr_shared_usage, false);
-	while ((usage_entry = dshash_seq_next(&status)) != NULL)
-	{
-		Assert(usage_entry->usage_count > 0);
-		if (!OidIsValid(dbid) || usage_entry->key.dbid == dbid)
-			rels_in_use = lappend_oid(rels_in_use, usage_entry->key.relid);
-	}
-	dshash_seq_term(&status);
-
-	return rels_in_use;
 }
 
 /*

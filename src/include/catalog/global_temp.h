@@ -88,6 +88,7 @@ extern void ReassignGlobalTempRelationStorage(RelFileLocator rlocator,
 extern void TransferGlobalTempRelationStorage(RelFileLocator rlocator,
 											  Oid newRelid);
 extern void InitGlobalTempRelation(Relation relation);
+extern void GlobalTempIndexValidityChanged(Oid indexId);
 extern void RegisterGlobalTempRelation(Relation relation, bool transactional);
 extern void ForgetGlobalTempRelation(Oid relid);
 extern void GlobalTempRelationAssumeNewRelfilelocator(Oid relid);
@@ -99,13 +100,12 @@ extern void AtEOSubXact_GlobalTempRelation(bool isCommit,
 										   SubTransactionId mySubid,
 										   SubTransactionId parentSubid);
 extern bool GlobalTempRelationHasData(Oid relid);
+extern bool OtherSessionHasGlobalTempData(Oid relid);
+extern List *GetAllGlobalTempRelationsWithData(Oid dbId);
 extern void SetGlobalTempRelationStatsVersion(Oid relid);
 extern bool GlobalTempRelationStatsAreValid(Oid relid);
 extern void GlobalTempRelationColumnTypeChanged(Oid relid, AttrNumber attnum,
 												XLogRecPtr attversion);
-extern void GlobalTempIndexValidityChanged(Oid indexId);
-extern bool OtherSessionHasGlobalTempData(Oid relid);
-extern List *GetAllGlobalTempRelationsWithData(Oid dbId);
 extern GtrInfo *GetGlobalTempRelationInfo(Oid relid);
 extern GtrInfo *GetGlobalTempRelationInfoForUpdate(Oid relid);
 extern GtrInfo *GetGlobalTempRelationInfoForInPlaceUpdate(Oid relid);
