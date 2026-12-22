@@ -55,15 +55,15 @@ step sel1 { SELECT * FROM gtt ORDER BY key; }
 step repack1 { REPACK gtt; }
 step vacfull1 { VACUUM FULL gtt; }
 step clus1 { CLUSTER gtt USING gtt_val_idx; }
-step mkts1 { CREATE TABLESPACE gtt_tblspc LOCATION ''; }
-step ts1 { ALTER TABLE gtt SET TABLESPACE gtt_tblspc; }
-step tsidx1 { ALTER INDEX gtt_pkey SET TABLESPACE gtt_tblspc; }
+step mkts1 { CREATE TABLESPACE regress_gtt_tblspc LOCATION ''; }
+step ts1 { ALTER TABLE gtt SET TABLESPACE regress_gtt_tblspc; }
+step tsidx1 { ALTER INDEX gtt_pkey SET TABLESPACE regress_gtt_tblspc; }
 step tsdef1
 {
   ALTER TABLE gtt SET TABLESPACE pg_default;
   ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
 }
-step dropts1 { DROP TABLESPACE gtt_tblspc; }
+step dropts1 { DROP TABLESPACE regress_gtt_tblspc; }
 step where1 { SELECT * FROM gtt_tablespaces ORDER BY 1; }
 step alter1
 {
@@ -74,7 +74,7 @@ step setam1 { ALTER TABLE gtt SET ACCESS METHOD gtt_heap2; }
 step altts1
 {
   ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
-    SET TABLESPACE gtt_tblspc;
+    SET TABLESPACE regress_gtt_tblspc;
 }
 step def1
 {

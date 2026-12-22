@@ -175,23 +175,23 @@ key|val
 
 
 starting permutation: mkts1 ins2 ins1 ts1 tsidx1 where1 where2 ins2b sel1 sel2 tsdef1 where1 dropts1
-step mkts1: CREATE TABLESPACE gtt_tblspc LOCATION '';
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
 step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
 step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
-step ts1: ALTER TABLE gtt SET TABLESPACE gtt_tblspc;
-step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE gtt_tblspc;
+step ts1: ALTER TABLE gtt SET TABLESPACE regress_gtt_tblspc;
+step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE regress_gtt_tblspc;
 step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
-relname |global_tablespace|local_tablespace
---------+-----------------+----------------
-gtt     |gtt_tblspc       |gtt_tblspc      
-gtt_pkey|gtt_tblspc       |gtt_tblspc      
+relname |global_tablespace |local_tablespace  
+--------+------------------+------------------
+gtt     |regress_gtt_tblspc|regress_gtt_tblspc
+gtt_pkey|regress_gtt_tblspc|regress_gtt_tblspc
 (2 rows)
 
 step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
-relname |global_tablespace|local_tablespace
---------+-----------------+----------------
-gtt     |gtt_tblspc       |pg_default      
-gtt_pkey|gtt_tblspc       |pg_default      
+relname |global_tablespace |local_tablespace
+--------+------------------+----------------
+gtt     |regress_gtt_tblspc|pg_default      
+gtt_pkey|regress_gtt_tblspc|pg_default      
 (2 rows)
 
 step ins2b: INSERT INTO gtt VALUES (3, 's2 row 3');
@@ -221,18 +221,18 @@ gtt     |pg_default       |pg_default
 gtt_pkey|pg_default       |pg_default      
 (2 rows)
 
-step dropts1: DROP TABLESPACE gtt_tblspc;
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
 
 starting permutation: mkts1 ts1 tsidx1 ins2 where2 tsdef1 where1 dropts1 disc2 dropts1
-step mkts1: CREATE TABLESPACE gtt_tblspc LOCATION '';
-step ts1: ALTER TABLE gtt SET TABLESPACE gtt_tblspc;
-step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE gtt_tblspc;
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
+step ts1: ALTER TABLE gtt SET TABLESPACE regress_gtt_tblspc;
+step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE regress_gtt_tblspc;
 step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
 step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
-relname |global_tablespace|local_tablespace
---------+-----------------+----------------
-gtt     |gtt_tblspc       |gtt_tblspc      
-gtt_pkey|gtt_tblspc       |gtt_tblspc      
+relname |global_tablespace |local_tablespace  
+--------+------------------+------------------
+gtt     |regress_gtt_tblspc|regress_gtt_tblspc
+gtt_pkey|regress_gtt_tblspc|regress_gtt_tblspc
 (2 rows)
 
 step tsdef1: 
@@ -246,26 +246,26 @@ gtt     |pg_default       |pg_default
 gtt_pkey|pg_default       |pg_default      
 (2 rows)
 
-step dropts1: DROP TABLESPACE gtt_tblspc;
-ERROR:  tablespace "gtt_tblspc" is not empty
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
+ERROR:  tablespace "regress_gtt_tblspc" is not empty
 step disc2: DISCARD GLOBAL TEMP;
-step dropts1: DROP TABLESPACE gtt_tblspc;
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
 
 starting permutation: mkts1 ins1 ins2 ts1 tsidx1 tsdef2 where1 where2 sel2 dropts1 tsdef1 where1 dropts1
-step mkts1: CREATE TABLESPACE gtt_tblspc LOCATION '';
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
 step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
 step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
-step ts1: ALTER TABLE gtt SET TABLESPACE gtt_tblspc;
-step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE gtt_tblspc;
+step ts1: ALTER TABLE gtt SET TABLESPACE regress_gtt_tblspc;
+step tsidx1: ALTER INDEX gtt_pkey SET TABLESPACE regress_gtt_tblspc;
 step tsdef2: 
   ALTER TABLE gtt SET TABLESPACE pg_default;
   ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
 
 step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
-relname |global_tablespace|local_tablespace
---------+-----------------+----------------
-gtt     |pg_default       |gtt_tblspc      
-gtt_pkey|pg_default       |gtt_tblspc      
+relname |global_tablespace|local_tablespace  
+--------+-----------------+------------------
+gtt     |pg_default       |regress_gtt_tblspc
+gtt_pkey|pg_default       |regress_gtt_tblspc
 (2 rows)
 
 step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
@@ -282,8 +282,8 @@ key|val
   2|s2 row 2
 (2 rows)
 
-step dropts1: DROP TABLESPACE gtt_tblspc;
-ERROR:  tablespace "gtt_tblspc" is not empty
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
+ERROR:  tablespace "regress_gtt_tblspc" is not empty
 step tsdef1: 
   ALTER TABLE gtt SET TABLESPACE pg_default;
   ALTER INDEX gtt_pkey SET TABLESPACE pg_default;
@@ -295,7 +295,7 @@ gtt     |pg_default       |pg_default
 gtt_pkey|pg_default       |pg_default      
 (2 rows)
 
-step dropts1: DROP TABLESPACE gtt_tblspc;
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
 
 starting permutation: ins1 ins2 alter1 setam1 def1 sel1 sel2
 step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
@@ -532,25 +532,25 @@ key|pg_typeof|val     |extra
 
 
 starting permutation: mkts1 ins1 altts1 where1 ins2 where2 sel2 tsdef1 where1 disc2 dropts1
-step mkts1: CREATE TABLESPACE gtt_tblspc LOCATION '';
+step mkts1: CREATE TABLESPACE regress_gtt_tblspc LOCATION '';
 step ins1: INSERT INTO gtt VALUES (1, 's1 row 1'), (2, 's1 row 2');
 step altts1: 
   ALTER TABLE gtt ALTER COLUMN key TYPE bigint,
-    SET TABLESPACE gtt_tblspc;
+    SET TABLESPACE regress_gtt_tblspc;
 
 step where1: SELECT * FROM gtt_tablespaces ORDER BY 1;
-relname |global_tablespace|local_tablespace
---------+-----------------+----------------
-gtt     |gtt_tblspc       |gtt_tblspc      
-gtt_pkey|pg_default       |pg_default      
+relname |global_tablespace |local_tablespace  
+--------+------------------+------------------
+gtt     |regress_gtt_tblspc|regress_gtt_tblspc
+gtt_pkey|pg_default        |pg_default        
 (2 rows)
 
 step ins2: INSERT INTO gtt VALUES (1, 's2 row 1'), (2, 's2 row 2');
 step where2: SELECT * FROM gtt_tablespaces ORDER BY 1;
-relname |global_tablespace|local_tablespace
---------+-----------------+----------------
-gtt     |gtt_tblspc       |gtt_tblspc      
-gtt_pkey|pg_default       |pg_default      
+relname |global_tablespace |local_tablespace  
+--------+------------------+------------------
+gtt     |regress_gtt_tblspc|regress_gtt_tblspc
+gtt_pkey|pg_default        |pg_default        
 (2 rows)
 
 step sel2: SELECT * FROM gtt ORDER BY key;
@@ -572,4 +572,4 @@ gtt_pkey|pg_default       |pg_default
 (2 rows)
 
 step disc2: DISCARD GLOBAL TEMP;
-step dropts1: DROP TABLESPACE gtt_tblspc;
+step dropts1: DROP TABLESPACE regress_gtt_tblspc;
