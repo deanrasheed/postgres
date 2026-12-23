@@ -4095,12 +4095,6 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 
 			/* No pg_class update, but we still need a relcache inval */
 			CacheInvalidateRelcacheByTuple(tuple);
-
-			/*
-			 * Schedule gtt_frozenxid and gtt_minmxid to be updated at the end
-			 * of the transaction.
-			 */
-			UpdateGlobalTempFrozenXids(false);
 		}
 		else
 		{

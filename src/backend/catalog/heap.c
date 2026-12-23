@@ -4053,58 +4053,6 @@ heap_truncate(List *relids)
 }
 
 /*
- *	heap_nontransactional_truncate
- *
- *	Perform a non-transactional truncate of the specified relation.
- */
-static void
-heap_nontransactional_truncate(Relation rel)
-{
-	TransactionId freezeXid;
-	MultiXactId minmulti;
-
-	table_relation_nontransactional_truncate(rel, &freezeXid, &minmulti);
-
-	/*
-	 * If rel is a global temporary relation, update its relfrozenxid and
-	 * relminmxid values in its session-local GtrInfo struct, and update this
-	 * backend's gtt_frozenxid and gtt_minmxid.
-	 *
-	 * XXX: Should we update pg_class for other types of relation?  For a
-	 * permanent relation, it would probably be pointless, because in that
-	 * case, this function is only used when truncating a relation created or
-	 * assigned a new relfilenumber in the current (sub)transaction, so its
-	 * XIDs won't have changed.  However, maybe it is worth doing for a local
-	 * temporary table when doing ON COMMIT DELETE ROWS.
-	 */
-	if (RelationIsGlobalTemp(rel))
-	{
-		Oid			relid = RelationGetRelid(rel);
-		GtrInfo    *gtr_info;
-
-		/*
-		 * Since the relation's storage was truncated non-transactionally, do
-		 * an in-place update of the relation's GtrInfo.  We set the frozen
-		 * XIDs to invalid so that the (now empty) relation doesn't prevent
-		 * datfrozenxid from advancing.
-		 */
-		gtr_info = GetGlobalTempRelationInfoForInPlaceUpdate(relid);
-		gtr_info->relfrozenxid = InvalidTransactionId;
-		gtr_info->relminmxid = InvalidMultiXactId;
-
-		/*
-		 * Schedule gtt_frozenxid and gtt_minmxid to be updated at the end of
-		 * the transaction.  It might seem as though we could do it
-		 * immediately, because the change to this relation cannot be rolled
-		 * back.  However, there may have been changes to other relations in
-		 * the current transaction that can be rolled back, if the transaction
-		 * aborts, so we have to defer this until then.
-		 */
-		UpdateGlobalTempFrozenXids(false);
-	}
-}
-
-/*
  *	 heap_truncate_one_rel
  *
  *	 This routine deletes all data within the specified relation.
@@ -4135,7 +4083,7 @@ heap_truncate_one_rel(Relation rel)
 		return;
 
 	/* Truncate the underlying relation */
-	heap_nontransactional_truncate(rel);
+	table_relation_nontransactional_truncate(rel);
 
 	/* If the relation has indexes, truncate the indexes too */
 	RelationTruncateIndexes(rel, lockmode);
@@ -4146,7 +4094,7 @@ heap_truncate_one_rel(Relation rel)
 	{
 		Relation	toastrel = table_open(toastrelid, lockmode);
 
-		heap_nontransactional_truncate(toastrel);
+		table_relation_nontransactional_truncate(toastrel);
 		RelationTruncateIndexes(toastrel, lockmode);
 		/* keep the lock... */
 		table_close(toastrel, NoLock);

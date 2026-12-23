@@ -673,15 +673,9 @@ typedef struct TableAmRoutine
 	 * made.  Often this can be implemented by truncating the underlying
 	 * storage to its minimal size.
 	 *
-	 * As output *freezeXid, *minmulti must be set to the same values that
-	 * relation_set_new_filelocator would return, if new storage were being
-	 * created.
-	 *
 	 * See also table_relation_nontransactional_truncate().
 	 */
-	void		(*relation_nontransactional_truncate) (Relation rel,
-													   TransactionId *freezeXid,
-													   MultiXactId *minmulti);
+	void		(*relation_nontransactional_truncate) (Relation rel);
 
 	/*
 	 * See table_relation_copy_data().
@@ -1799,17 +1793,11 @@ table_relation_set_new_filelocator(Relation rel,
  * Non-transactional meaning that there's no need to support rollbacks. This
  * commonly only is used to perform truncations for relation storage created in
  * the current transaction.
- *
- * *freezeXid and *minmulti are set in the same way as
- * table_relation_set_new_filelocator().
  */
 static inline void
-table_relation_nontransactional_truncate(Relation rel,
-										 TransactionId *freezeXid,
-										 MultiXactId *minmulti)
+table_relation_nontransactional_truncate(Relation rel)
 {
-	rel->rd_tableam->relation_nontransactional_truncate(rel, freezeXid,
-														minmulti);
+	rel->rd_tableam->relation_nontransactional_truncate(rel);
 }
 
 /*
