@@ -95,11 +95,9 @@
 #include "funcapi.h"
 #include "lib/dshash.h"
 #include "miscadmin.h"
-#include "storage/lwlock.h"
+#include "storage/dsm_registry.h"
 #include "storage/proc.h"
 #include "storage/procarray.h"
-#include "storage/shmem.h"
-#include "storage/subsystems.h"
 #include "utils/builtins.h"
 #include "utils/catcache.h"
 #include "utils/fmgroids.h"
@@ -294,51 +292,11 @@ static const dshash_parameters gtr_shared_usage_params = {
 	sizeof(GtrSharedUsageEntry),
 	dshash_memcmp,
 	dshash_memhash,
-	dshash_memcpy,
-	LWTRANCHE_GLOBAL_TEMP_REL_USAGE_HASH
+	dshash_memcpy
+	/* tranche_id is assigned by the DSM registry */
 };
 
-static dsa_area *gtr_shared_usage_dsa;
 static dshash_table *gtr_shared_usage;
-
-/*
- * gtr_shmem_control
- *
- *	Shared memory state for the global temporary relation shared usage table.
- */
-typedef struct GlobalTempRelShmemControl
-{
-	dsa_handle dsa_handle;		/* usage table's DSA handle */
-	dshash_table_handle dshash_handle;	/* usage table's dshash handle */
-} GlobalTempRelShmemControl;
-
-static GlobalTempRelShmemControl *gtr_shmem_control;
-
-/*
- * GlobalTempRelShmemCallbacks
- *
- *	Callbacks to register our shared memory requirements and initialize it.
- */
-static void
-gtr_shmem_request(void *arg)
-{
-	ShmemRequestStruct(.name = "Global Temporary Relation Usage Table",
-					   .size = sizeof(GlobalTempRelShmemControl),
-					   .ptr = (void **) &gtr_shmem_control,
-		);
-}
-
-static void
-gtr_shmem_init(void *arg)
-{
-	gtr_shmem_control->dsa_handle = DSA_HANDLE_INVALID;
-	gtr_shmem_control->dshash_handle = DSHASH_HANDLE_INVALID;
-}
-
-const ShmemCallbacks GlobalTempRelShmemCallbacks = {
-	.request_fn = gtr_shmem_request,
-	.init_fn = gtr_shmem_init,
-};
 
 /*
  * gtr_init_tables
@@ -601,46 +559,11 @@ gtr_clear_has_data(GtrEntry *gtr_entry)
 static void
 gtr_init_usage_table(void)
 {
+	bool		found;
+
 	if (gtr_shared_usage == NULL)
-	{
-		MemoryContext oldcontext;
-
-		/* Use a lock to ensure only one process creates the table */
-		LWLockAcquire(GlobalTempRelUsageInitLock, LW_EXCLUSIVE);
-
-		/* Be sure any local memory allocated by DSA routines is persistent */
-		oldcontext = MemoryContextSwitchTo(TopMemoryContext);
-
-		if (gtr_shmem_control->dshash_handle == DSHASH_HANDLE_INVALID)
-		{
-			/* Initialize dynamic shared hash table to track shared usage */
-			gtr_shared_usage_dsa = dsa_create(LWTRANCHE_GLOBAL_TEMP_REL_USAGE_DSA);
-			dsa_pin(gtr_shared_usage_dsa);
-			dsa_pin_mapping(gtr_shared_usage_dsa);
-
-			gtr_shared_usage = dshash_create(gtr_shared_usage_dsa,
-											 &gtr_shared_usage_params, NULL);
-
-			/* Store handles in shared memory for other backends to use */
-			gtr_shmem_control->dsa_handle = dsa_get_handle(gtr_shared_usage_dsa);
-			gtr_shmem_control->dshash_handle =
-				dshash_get_hash_table_handle(gtr_shared_usage);
-		}
-		else
-		{
-			/* Attach to existing dynamic shared hash table */
-			gtr_shared_usage_dsa = dsa_attach(gtr_shmem_control->dsa_handle);
-			dsa_pin_mapping(gtr_shared_usage_dsa);
-
-			gtr_shared_usage = dshash_attach(gtr_shared_usage_dsa,
-											 &gtr_shared_usage_params,
-											 gtr_shmem_control->dshash_handle,
-											 NULL);
-		}
-
-		MemoryContextSwitchTo(oldcontext);
-		LWLockRelease(GlobalTempRelUsageInitLock);
-	}
+		gtr_shared_usage = GetNamedDSHash("global_temp_relation_usage",
+										  &gtr_shared_usage_params, &found);
 }
 
 /*
