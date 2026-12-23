@@ -565,8 +565,7 @@ XLogSimpleInsertInt64(RmgrId rmid, uint8 info, int64 value)
 XLogRecPtr
 XLogGetFakeLSN(Relation rel)
 {
-	if (rel->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
-		rel->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+	if (RELPERSISTENCE_IS_TEMP(rel->rd_rel->relpersistence))
 	{
 		/*
 		 * Temporary relations are only accessible in our session, so a simple

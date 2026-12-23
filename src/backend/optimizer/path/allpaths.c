@@ -679,8 +679,7 @@ set_rel_consider_parallel(PlannerInfo *root, RelOptInfo *rel,
 			 * for now, bail out if we see a temporary table.
 			 */
 			relpersistence = get_rel_persistence(rte->relid);
-			if (relpersistence == RELPERSISTENCE_TEMP ||
-				relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+			if (RELPERSISTENCE_IS_TEMP(relpersistence))
 				return;
 
 			/*

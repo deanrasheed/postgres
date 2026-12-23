@@ -4269,8 +4269,7 @@ ReindexRelationConcurrently(const ReindexStmt *stmt, Oid relationOid, const Rein
 		idx->amId = indexRel->rd_rel->relam;
 
 		/* This function shouldn't be called for temporary relations. */
-		if (indexRel->rd_rel->relpersistence == RELPERSISTENCE_TEMP ||
-			indexRel->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		if (RELPERSISTENCE_IS_TEMP(indexRel->rd_rel->relpersistence))
 			elog(ERROR, "cannot reindex a temporary table concurrently");
 
 		pgstat_progress_start_command(PROGRESS_COMMAND_CREATE_INDEX, idx->tableId);

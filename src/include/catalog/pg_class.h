@@ -187,6 +187,14 @@ MAKE_SYSCACHE(RELNAMENSP, pg_class_relname_nsp_index, 128);
 #define		  RELPERSISTENCE_TEMP		't' /* temp table (in temp schema) */
 #define		  RELPERSISTENCE_GLOBAL_TEMP 'g'	/* global temporary table */
 
+/*
+ * Does the specified relpersistence denote any kind of temporary relation
+ * (local or global), whose contents are private to the session?
+ */
+#define RELPERSISTENCE_IS_TEMP(relpersistence) \
+	((relpersistence) == RELPERSISTENCE_TEMP || \
+	 (relpersistence) == RELPERSISTENCE_GLOBAL_TEMP)
+
 /* on-commit action; only temporary tables support values other than 'n' */
 #define		  RELONCOMMIT_NONE			'n' /* default: no action */
 #define		  RELONCOMMIT_PRESERVE_ROWS 'p' /* keep table rows on commit */

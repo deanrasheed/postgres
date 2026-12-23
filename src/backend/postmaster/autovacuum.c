@@ -2205,8 +2205,7 @@ do_autovacuum(void)
 		/*
 		 * We cannot safely process other backends' temp tables, so skip 'em.
 		 */
-		if (classForm->relpersistence == RELPERSISTENCE_TEMP ||
-			classForm->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		if (RELPERSISTENCE_IS_TEMP(classForm->relpersistence))
 			continue;
 
 		relid = classForm->oid;
@@ -2290,8 +2289,7 @@ do_autovacuum(void)
 		 */
 		if (!((classForm->relkind == RELKIND_RELATION ||
 			   classForm->relkind == RELKIND_MATVIEW) &&
-			  (classForm->relpersistence == RELPERSISTENCE_TEMP ||
-			   classForm->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)))
+			  (RELPERSISTENCE_IS_TEMP(classForm->relpersistence))))
 		{
 			UnlockRelationOid(relid, AccessExclusiveLock);
 			continue;
@@ -3751,8 +3749,7 @@ pg_stat_get_autovacuum_scores(PG_FUNCTION_ARGS)
 			form->relkind != RELKIND_MATVIEW &&
 			form->relkind != RELKIND_TOASTVALUE)
 			continue;
-		if (form->relpersistence == RELPERSISTENCE_TEMP ||
-			form->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		if (RELPERSISTENCE_IS_TEMP(form->relpersistence))
 			continue;
 
 		relopts = get_effective_relopts(tup, RelationGetDescr(rel),

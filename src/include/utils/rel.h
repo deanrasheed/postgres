@@ -676,8 +676,7 @@ RelationCloseSmgr(Relation relation)
  *		True if relation's pages are stored in local buffers.
  */
 #define RelationUsesLocalBuffers(relation) \
-	((relation)->rd_rel->relpersistence == RELPERSISTENCE_TEMP || \
-	 (relation)->rd_rel->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+	(RELPERSISTENCE_IS_TEMP((relation)->rd_rel->relpersistence))
 
 /*
  * RELATION_IS_LOCAL

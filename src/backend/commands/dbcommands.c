@@ -419,8 +419,7 @@ ScanSourceDatabasePgClassTuple(HeapTupleData *tuple, Oid tbid, Oid dbid,
 	 */
 	if (classForm->reltablespace == GLOBALTABLESPACE_OID ||
 		!RELKIND_HAS_STORAGE(classForm->relkind) ||
-		classForm->relpersistence == RELPERSISTENCE_TEMP ||
-		classForm->relpersistence == RELPERSISTENCE_GLOBAL_TEMP)
+		RELPERSISTENCE_IS_TEMP(classForm->relpersistence))
 		return NULL;
 
 	/*
