@@ -130,8 +130,7 @@ static void vac_truncate_clog(TransactionId frozenXID,
 							  TransactionId lastSaneFrozenXid,
 							  MultiXactId lastSaneMinMulti);
 static bool vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
-					   BufferAccessStrategy bstrategy, bool isTopLevel,
-					   bool *isGtr);
+					   BufferAccessStrategy bstrategy, bool isTopLevel);
 static double compute_parallel_delay(void);
 static VacOptValue get_vacoptval_from_boolean(DefElem *def);
 static bool vac_tid_reaped(ItemPointer itemptr, void *state);
@@ -504,7 +503,6 @@ vacuum(List *relations, const VacuumParams *params, BufferAccessStrategy bstrate
 	const char *stmttype;
 	volatile bool in_outer_xact,
 				use_own_xacts;
-	bool		have_gtrs = false;
 
 	stmttype = (params->options & VACOPT_VACUUM) ? "VACUUM" : "ANALYZE";
 
@@ -633,16 +631,11 @@ vacuum(List *relations, const VacuumParams *params, BufferAccessStrategy bstrate
 		foreach(cur, relations)
 		{
 			VacuumRelation *vrel = lfirst_node(VacuumRelation, cur);
-			bool		isGtr = false;
-			bool		doAnalyse;
 
 			if (params->options & VACOPT_VACUUM)
 			{
-				doAnalyse = vacuum_rel(vrel->oid, vrel->relation, *params,
-									   bstrategy, isTopLevel, &isGtr);
-				if (isGtr)
-					have_gtrs = true;
-				if (!doAnalyse)
+				if (!vacuum_rel(vrel->oid, vrel->relation, *params, bstrategy,
+								isTopLevel))
 					continue;
 			}
 
@@ -711,19 +704,6 @@ vacuum(List *relations, const VacuumParams *params, BufferAccessStrategy bstrate
 		 * PostgresMain().
 		 */
 		StartTransactionCommand();
-	}
-
-	if (params->options & VACOPT_VACUUM && !AmAutoVacuumWorkerProcess())
-	{
-		/*
-		 * If we vacuumed any global temporary relations, update this
-		 * backend's gtt_frozenxid and gtt_minmxid immediately (the vacuum
-		 * cannot be rolled back).  This makes the new values available to
-		 * vac_update_datfrozenxid(), below.  We skip this for autovacuum,
-		 * which cannot vacuum global temporary relations.
-		 */
-		if (have_gtrs)
-			UpdateGlobalTempFrozenXids(true);
 	}
 
 	if ((params->options & VACOPT_VACUUM) &&
@@ -1533,7 +1513,6 @@ vac_update_relstats(Relation relation,
 	Form_pg_class pgcform;
 	GtrInfo    *gtr_info;
 	bool		dirty,
-				gtr_dirty,
 				futurexid,
 				futuremxid;
 	TransactionId oldfrozenxid;
@@ -1575,18 +1554,16 @@ vac_update_relstats(Relation relation,
 		pgcform = (Form_pg_class) GETSTRUCT(ctup);
 	}
 
-	/* Apply statistical updates, if any, to copied tuple(s) */
+	/* Apply statistical updates, if any, to copied tuple / gtr_info */
 
 	dirty = false;
-	gtr_dirty = false;
-	SetEffective_relpages(pgcform, gtr_info, (int32) num_pages,
-						  &dirty, &gtr_dirty);
-	SetEffective_reltuples(pgcform, gtr_info, (float4) num_tuples,
-						   &dirty, &gtr_dirty);
-	SetEffective_relallvisible(pgcform, gtr_info, (int32) num_all_visible_pages,
-							   &dirty, &gtr_dirty);
-	SetEffective_relallfrozen(pgcform, gtr_info, (int32) num_all_frozen_pages,
-							  &dirty, &gtr_dirty);
+	SetEffectiveAttr(pgcform, gtr_info, relpages, (int32) num_pages, dirty);
+	SetEffectiveAttr(pgcform, gtr_info, reltuples,
+					 (float4) num_tuples, dirty);
+	SetEffectiveAttr(pgcform, gtr_info, relallvisible,
+					 (int32) num_all_visible_pages, dirty);
+	SetEffectiveAttr(pgcform, gtr_info, relallfrozen,
+					 (int32) num_all_frozen_pages, dirty);
 
 	/* Apply DDL updates, but not inside an outer transaction (see above) */
 
@@ -1642,7 +1619,7 @@ vac_update_relstats(Relation relation,
 		minmulti = InvalidMultiXactId;
 	}
 
-	oldfrozenxid = GetEffective_relfrozenxid(pgcform, gtr_info);
+	oldfrozenxid = EffectiveAttr(pgcform, gtr_info, relfrozenxid);
 	futurexid = false;
 	if (frozenxid_updated)
 		*frozenxid_updated = false;
@@ -1657,15 +1634,15 @@ vac_update_relstats(Relation relation,
 
 		if (update)
 		{
-			SetEffective_relfrozenxid(pgcform, gtr_info, frozenxid,
-									  &dirty, &gtr_dirty);
+			EffectiveAttr(pgcform, gtr_info, relfrozenxid) = frozenxid;
+			dirty = true;
 			if (frozenxid_updated)
 				*frozenxid_updated = true;
 		}
 	}
 
 	/* Similarly for relminmxid */
-	oldminmulti = GetEffective_relminmxid(pgcform, gtr_info);
+	oldminmulti = EffectiveAttr(pgcform, gtr_info, relminmxid);
 	futuremxid = false;
 	if (minmulti_updated)
 		*minmulti_updated = false;
@@ -1680,8 +1657,8 @@ vac_update_relstats(Relation relation,
 
 		if (update)
 		{
-			SetEffective_relminmxid(pgcform, gtr_info, minmulti,
-									&dirty, &gtr_dirty);
+			EffectiveAttr(pgcform, gtr_info, relminmxid) = minmulti;
+			dirty = true;
 			if (minmulti_updated)
 				*minmulti_updated = true;
 		}
@@ -1693,24 +1670,20 @@ vac_update_relstats(Relation relation,
 		 * If anything changed in a global temporary relation, do a relcache
 		 * inval, to cause the new values to be loaded.  (This only affects
 		 * our own relcache, since the values are session-local, but there's
-		 * no way to send a local-only inval.)
+		 * no way to send a local-only inval.)  Also schedule gtt_frozenxid
+		 * and gtt_minmxid to be updated at the end of the transaction.
 		 */
-		Assert(!dirty);
-		if (gtr_dirty)
+		if (dirty)
+		{
 			CacheInvalidateRelcacheByRelid(relid);
+			UpdateGlobalTempFrozenXids();
+		}
 	}
 	else
 	{
-		/* If anything in pg_class changed, write out the tuple */
+		/* If anything changed, write out the tuple. */
 		if (dirty)
-		{
 			systable_inplace_update_finish(inplace_state, ctup);
-
-			/*
-			 * the above sends transactional and immediate cache inval
-			 * messages
-			 */
-		}
 		else
 			systable_inplace_update_cancel(inplace_state);
 
@@ -2230,7 +2203,7 @@ vac_truncate_clog(TransactionId frozenXID,
  */
 static bool
 vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
-		   BufferAccessStrategy bstrategy, bool isTopLevel, bool *isGtr)
+		   BufferAccessStrategy bstrategy, bool isTopLevel)
 {
 	LOCKMODE	lmode;
 	Relation	rel;
@@ -2339,26 +2312,19 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 		return false;
 	}
 
-	if (RelationIsGlobalTemp(rel))
+	/*
+	 * Silently ignore global temporary relations that have no data in this
+	 * session.  Trying to vacuum these would fail, since they have no frozen
+	 * XIDs.  Note that this captures all partitioned global temporary tables,
+	 * since they never have storage, and we handle this the same as below.
+	 */
+	if (RelationIsGlobalTemp(rel) && !GlobalTempRelationHasData(relid))
 	{
-		/*
-		 * Silently ignore global temporary relations that have no data in
-		 * this session.  Trying to vacuum these would fail, since they have
-		 * no frozen XIDs.  Note that this captures all partitioned global
-		 * temporary tables, since they never have storage, and we handle this
-		 * the same as below.
-		 */
-		if (!GlobalTempRelationHasData(relid))
-		{
-			relation_close(rel, lmode);
-			PopActiveSnapshot();
-			CommitTransactionCommand();
-			/* It's OK to proceed with ANALYZE on this table */
-			return true;
-		}
-
-		/* tell caller we're vacuuming a global temporary relation */
-		*isGtr = true;
+		relation_close(rel, lmode);
+		PopActiveSnapshot();
+		CommitTransactionCommand();
+		/* It's OK to proceed with ANALYZE on this table */
+		return true;
 	}
 
 	/*
@@ -2631,7 +2597,7 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 		toast_vacuum_params.toast_parent = relid;
 
 		vacuum_rel(toast_relid, NULL, toast_vacuum_params, bstrategy,
-				   isTopLevel, isGtr);
+				   isTopLevel);
 	}
 
 	/*

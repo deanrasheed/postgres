@@ -4079,11 +4079,12 @@ SetRelationTableSpace(Relation rel,
 	 * using the relation keep their storage in the old tablespace, until they
 	 * discard it.
 	 */
-	SetEffective_reltablespace(rd_rel, gtr_info,
-							   newTableSpaceId == MyDatabaseTableSpace ?
-							   InvalidOid : newTableSpaceId);
+	rd_rel->reltablespace = (newTableSpaceId == MyDatabaseTableSpace) ?
+		InvalidOid : newTableSpaceId;
+	if (gtr_info != NULL)
+		gtr_info->reltablespace = rd_rel->reltablespace;
 	if (RelFileNumberIsValid(newRelFilenumber))
-		SetEffective_relfilenode(rd_rel, gtr_info, newRelFilenumber);
+		EffectiveAttr(rd_rel, gtr_info, relfilenode) = newRelFilenumber;
 	CatalogTupleUpdate(pg_class, &otid, tuple);
 	UnlockTuple(pg_class, &otid, InplaceUpdateTupleLock);
 

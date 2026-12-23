@@ -2337,7 +2337,7 @@ RegisterGlobalTempRelation(Relation relation, bool transactional)
 		 */
 		if (!TransactionIdIsValid(MyProc->gtt_frozenxid) ||
 			!MultiXactIdIsValid(MyProc->gtt_minmxid))
-			UpdateGlobalTempFrozenXids(false);
+			UpdateGlobalTempFrozenXids();
 	}
 
 	/*
@@ -2374,7 +2374,7 @@ ForgetGlobalTempRelation(Oid relid)
 	EOXactListAdd(relid);
 
 	/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
-	UpdateGlobalTempFrozenXids(false);
+	UpdateGlobalTempFrozenXids();
 }
 
 /*
@@ -2604,7 +2604,7 @@ ProcessInvalidatedGlobalTempRelations(void)
 		gtr_remove_dropped_statistics();
 
 		/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
-		UpdateGlobalTempFrozenXids(false);
+		UpdateGlobalTempFrozenXids();
 
 		/* All dropped relations have been processed, as of this subxact */
 		processed_dropped_subid = GetCurrentSubTransactionId();
@@ -2614,29 +2614,20 @@ ProcessInvalidatedGlobalTempRelations(void)
 /*
  * UpdateGlobalTempFrozenXids
  *
- *	Update this backend's gtt_frozenxid and gtt_minmxid values, setting them
- *	to the minimum relfrozenxid and relminmxid values over all global
- *	temporary tables that we have data in.
+ *	Schedule this backend's gtt_frozenxid and gtt_minmxid values to be updated
+ *	at the end of the main transaction, setting them to the minimum
+ *	relfrozenxid and relminmxid values over all global temporary tables that we
+ *	have data in.
  *
- *	If "immediate" is true, the change takes place immediately, and cannot be
- *	rolled back.  This is only safe if none of the changes to any relation's
- *	frozen Xids can be rolled back, so really only VACUUM qualifies.
- *
- *	If "immediate" is false, the updates are deferred until the end of the main
- *	transaction.  This is required in cases where some or all of the changes made
- *	may be rolled back (e.g., a DROP that makes it seem as though
- *	gtt_frozenxid and/or gtt_minmxid can be advanced, only to be rolled back).
- *	Other backends must only see the final state that we commit.
+ *	This must be deferred, because some or all of the changes made may be
+ *	rolled back (e.g., a DROP that makes it seem as though gtt_frozenxid and/or
+ *	gtt_minmxid can be advanced, only to be rolled back).  Other backends must
+ *	only see the final state that we commit.
  */
 void
-UpdateGlobalTempFrozenXids(bool immediate)
+UpdateGlobalTempFrozenXids(void)
 {
-	if (immediate)
-		/* Update gtt_frozenxid and gtt_minmxid immediately */
-		gtr_update_global_temp_frozen_xids();
-	else
-		/* Flag gtt_frozenxid and gtt_minmxid to be updated at end of xact */
-		update_global_temp_frozenxids = true;
+	update_global_temp_frozenxids = true;
 }
 
 /*

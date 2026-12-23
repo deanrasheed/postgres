@@ -95,7 +95,7 @@ extern void ForgetGlobalTempRelation(Oid relid);
 extern void GlobalTempRelationAssumeNewRelfilelocator(Oid relid);
 extern void InvalidateGlobalTempRelation(Oid relid);
 extern void ProcessInvalidatedGlobalTempRelations(void);
-extern void UpdateGlobalTempFrozenXids(bool immediate);
+extern void UpdateGlobalTempFrozenXids(void);
 extern void AtEOXact_GlobalTempRelation(bool isCommit);
 extern void AtEOSubXact_GlobalTempRelation(bool isCommit,
 										   SubTransactionId mySubid,
@@ -116,314 +116,36 @@ extern HeapTuple GetEffectivePgIndexTuple(Oid indexrelid);
 extern void DiscardGlobalTempRelations(void);
 
 /*
- * Get the effective value of relfilenode for a relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline Oid
-GetEffective_relfilenode(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->relfilenode : class_form->relfilenode;
-}
-
-/*
- * Get the effective value of reltablespace for a relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline Oid
-GetEffective_reltablespace(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->reltablespace : class_form->reltablespace;
-}
-
-/*
- * Get the effective value of relpages for a relation.  For a global temporary
- * relation, the value from gtr_info (if present) takes precedence.
- */
-static inline int32
-GetEffective_relpages(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->relpages : class_form->relpages;
-}
-
-/*
- * Get the effective value of reltuples for a relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline float4
-GetEffective_reltuples(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->reltuples : class_form->reltuples;
-}
-
-/*
- * Get the effective value of relallvisible for a relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline int32
-GetEffective_relallvisible(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->relallvisible : class_form->relallvisible;
-}
-
-/*
- * Get the effective value of relallfrozen for a relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline int32
-GetEffective_relallfrozen(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->relallfrozen : class_form->relallfrozen;
-}
-
-/*
- * Get the effective value of relfrozenxid for a relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline TransactionId
-GetEffective_relfrozenxid(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->relfrozenxid : class_form->relfrozenxid;
-}
-
-/*
- * Get the effective value of relminmxid for a relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline MultiXactId
-GetEffective_relminmxid(Form_pg_class class_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->relminmxid : class_form->relminmxid;
-}
-
-/*
- * Get the effective value of indisvalid for an index relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline bool
-GetEffective_indisvalid(Form_pg_index index_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->indisvalid : index_form->indisvalid;
-}
-
-/*
- * Get the effective value of indisready for an index relation.  For a global
- * temporary relation, the value from gtr_info (if present) takes precedence.
- */
-static inline bool
-GetEffective_indisready(Form_pg_index index_form, GtrInfo *gtr_info)
-{
-	return gtr_info != NULL ? gtr_info->indisready : index_form->indisready;
-}
-
-/*
- * Set the effective value of relfilenode for a relation.  For a global
- * temporary relation, GetGlobalTempRelationInfoForUpdate() should have been
- * used to obtain gtr_info, and it will be updated instead of the pg_class
- * entry.  Otherwise, the value is set in the pg_class entry.
- */
-static inline void
-SetEffective_relfilenode(Form_pg_class class_form, GtrInfo *gtr_info, Oid newval)
-{
-	if (gtr_info != NULL)
-		gtr_info->relfilenode = newval;
-	else
-		class_form->relfilenode = newval;
-}
-
-/*
- * Set the effective value of reltablespace for a relation.  For a global
- * temporary relation, GetGlobalTempRelationInfoForUpdate() should have been
- * used to obtain gtr_info, and it will be updated *in addition to* updating
- * the pg_class entry, since we want a tablespace change to apply to both the
- * current session and all future sessions.
- */
-static inline void
-SetEffective_reltablespace(Form_pg_class class_form, GtrInfo *gtr_info, Oid newval)
-{
-	/* NB: newval is set *both* locally and globally */
-	if (gtr_info != NULL)
-		gtr_info->reltablespace = newval;
-	class_form->reltablespace = newval;
-}
-
-/*
- * Set the effective value of relpages for a relation.  For a global temporary
- * relation, GetGlobalTempRelationInfoFor[InPlace]Update() should have been
- * used to obtain gtr_info, and it will be updated instead of the pg_class
- * entry.  Otherwise, the value is set in the pg_class entry.
+ * EffectiveAttr
+ *		The effective value in this session of a pg_class or pg_index
+ *		attribute that may be session-local.
  *
- * If non-NULL, the class_dirty or gtr_dirty flag is set to true, if the value
- * in pg_class or gtr_info actually changes.
+ * "form" is a Form_pg_class or Form_pg_index, and gtr_info is a GtrInfo *, or
+ * NULL if the relation is not a global temporary relation used in this
+ * session.  If gtr_info is not NULL, the value in it takes precedence, and
+ * form is not accessed.  This is an lvalue, so it may be assigned to, provided
+ * that gtr_info was obtained using GetGlobalTempRelationInfoForUpdate() or
+ * GetGlobalTempRelationInfoForInPlaceUpdate().
+ *
+ * Beware of multiple evaluations of arguments!
  */
-static inline void
-SetEffective_relpages(Form_pg_class class_form, GtrInfo *gtr_info,
-					  int32 newval, bool *class_dirty, bool *gtr_dirty)
-{
-	if (gtr_info != NULL)
-	{
-		if (newval != gtr_info->relpages)
-		{
-			gtr_info->relpages = newval;
-			if (gtr_dirty != NULL)
-				*gtr_dirty = true;
-		}
-	}
-	else if (newval != class_form->relpages)
-	{
-		class_form->relpages = newval;
-		if (class_dirty != NULL)
-			*class_dirty = true;
-	}
-}
+#define EffectiveAttr(form, gtr_info, attr) \
+	(*((gtr_info) != NULL ? &(gtr_info)->attr : &(form)->attr))
 
 /*
- * Set the effective value of reltuples for a relation.  For a global
- * temporary relation, GetGlobalTempRelationInfoFor[InPlace]Update() should
- * have been used to obtain gtr_info, and it will be updated instead of the
- * pg_class entry.  Otherwise, the value is set in the pg_class entry.
+ * SetEffectiveAttr
+ *		Set the effective value of a pg_class or pg_index attribute, setting
+ *		the "dirty" flag to true, if the value actually changes.
  *
- * If non-NULL, the class_dirty or gtr_dirty flag is set to true, if the value
- * in pg_class or gtr_info actually changes.
+ * Beware of multiple evaluations of arguments!
  */
-static inline void
-SetEffective_reltuples(Form_pg_class class_form, GtrInfo *gtr_info,
-					   float4 newval, bool *class_dirty, bool *gtr_dirty)
-{
-	if (gtr_info != NULL)
-	{
-		if (newval != gtr_info->reltuples)
-		{
-			gtr_info->reltuples = newval;
-			if (gtr_dirty != NULL)
-				*gtr_dirty = true;
-		}
-	}
-	else if (newval != class_form->reltuples)
-	{
-		class_form->reltuples = newval;
-		if (class_dirty != NULL)
-			*class_dirty = true;
-	}
-}
-
-/*
- * Set the effective value of relallvisible for a relation.  For a global
- * temporary relation, GetGlobalTempRelationInfoFor[InPlace]Update() should
- * have been used to obtain gtr_info, and it will be updated instead of the
- * pg_class entry.  Otherwise, the value is set in the pg_class entry.
- *
- * If non-NULL, the class_dirty or gtr_dirty flag is set to true, if the value
- * in pg_class or gtr_info actually changes.
- */
-static inline void
-SetEffective_relallvisible(Form_pg_class class_form, GtrInfo *gtr_info,
-						   int32 newval, bool *class_dirty, bool *gtr_dirty)
-{
-	if (gtr_info != NULL)
-	{
-		if (newval != gtr_info->relallvisible)
-		{
-			gtr_info->relallvisible = newval;
-			if (gtr_dirty != NULL)
-				*gtr_dirty = true;
-		}
-	}
-	else if (newval != class_form->relallvisible)
-	{
-		class_form->relallvisible = newval;
-		if (class_dirty != NULL)
-			*class_dirty = true;
-	}
-}
-
-/*
- * Set the effective value of relallfrozen for a relation.  For a global
- * temporary relation, GetGlobalTempRelationInfoFor[InPlace]Update() should
- * have been used to obtain gtr_info, and it will be updated instead of the
- * pg_class entry.  Otherwise, the value is set in the pg_class entry.
- *
- * If non-NULL, the class_dirty or gtr_dirty flag is set to true, if the value
- * in pg_class or gtr_info actually changes.
- */
-static inline void
-SetEffective_relallfrozen(Form_pg_class class_form, GtrInfo *gtr_info,
-						  int32 newval, bool *class_dirty, bool *gtr_dirty)
-{
-	if (gtr_info != NULL)
-	{
-		if (newval != gtr_info->relallfrozen)
-		{
-			gtr_info->relallfrozen = newval;
-			if (gtr_dirty != NULL)
-				*gtr_dirty = true;
-		}
-	}
-	else if (newval != class_form->relallfrozen)
-	{
-		class_form->relallfrozen = newval;
-		if (class_dirty != NULL)
-			*class_dirty = true;
-	}
-}
-
-/*
- * Set the effective value of relfrozenxid for a relation.  For a global
- * temporary relation, GetGlobalTempRelationInfoFor[InPlace]Update() should
- * have been used to obtain gtr_info, and it will be updated instead of the
- * pg_class entry.  Otherwise, the value is set in the pg_class entry.
- *
- * If non-NULL, the class_dirty or gtr_dirty flag is set to true, if the value
- * in pg_class or gtr_info actually changes.
- */
-static inline void
-SetEffective_relfrozenxid(Form_pg_class class_form, GtrInfo *gtr_info,
-						  TransactionId newval, bool *class_dirty, bool *gtr_dirty)
-{
-	if (gtr_info != NULL)
-	{
-		if (newval != gtr_info->relfrozenxid)
-		{
-			gtr_info->relfrozenxid = newval;
-			if (gtr_dirty != NULL)
-				*gtr_dirty = true;
-		}
-	}
-	else if (newval != class_form->relfrozenxid)
-	{
-		class_form->relfrozenxid = newval;
-		if (class_dirty != NULL)
-			*class_dirty = true;
-	}
-}
-
-/*
- * Set the effective value of relminmxid for a relation.  For a global
- * temporary relation, GetGlobalTempRelationInfoFor[InPlace]Update() should
- * have been used to obtain gtr_info, and it will be updated instead of the
- * pg_class entry.  Otherwise, the value is set in the pg_class entry.
- *
- * If non-NULL, the class_dirty or gtr_dirty flag is set to true, if the value
- * in pg_class or gtr_info actually changes.
- */
-static inline void
-SetEffective_relminmxid(Form_pg_class class_form, GtrInfo *gtr_info,
-						MultiXactId newval, bool *class_dirty, bool *gtr_dirty)
-{
-	if (gtr_info != NULL)
-	{
-		if (newval != gtr_info->relminmxid)
-		{
-			gtr_info->relminmxid = newval;
-			if (gtr_dirty != NULL)
-				*gtr_dirty = true;
-		}
-	}
-	else if (newval != class_form->relminmxid)
-	{
-		class_form->relminmxid = newval;
-		if (class_dirty != NULL)
-			*class_dirty = true;
-	}
-}
+#define SetEffectiveAttr(form, gtr_info, attr, newval, dirty) \
+	do { \
+		if (EffectiveAttr(form, gtr_info, attr) != (newval)) \
+		{ \
+			EffectiveAttr(form, gtr_info, attr) = (newval); \
+			(dirty) = true; \
+		} \
+	} while (0)
 
 #endif							/* GLOBAL_TEMP_H */

@@ -113,8 +113,7 @@ relation_statistics_update_internal(Oid reloid, FunctionCallInfo fcinfo)
 	HeapTuple	ctup;
 	Form_pg_class pgcform;
 	GtrInfo    *gtr_info;
-	bool		gtr_dirty;
-	bool		dirty;
+	bool		dirty = false;
 	bool		result = true;
 
 	if (!PG_ARGISNULL(RELPAGES_ARG))
@@ -184,35 +183,27 @@ relation_statistics_update_internal(Oid reloid, FunctionCallInfo fcinfo)
 	else
 		gtr_info = NULL;
 
-	dirty = false;
-	gtr_dirty = false;
-
 	if (update_relpages)
-		SetEffective_relpages(pgcform, gtr_info, relpages,
-							  &dirty, &gtr_dirty);
+		SetEffectiveAttr(pgcform, gtr_info, relpages, relpages, dirty);
 
 	if (update_reltuples)
-		SetEffective_reltuples(pgcform, gtr_info, reltuples,
-							   &dirty, &gtr_dirty);
+		SetEffectiveAttr(pgcform, gtr_info, reltuples, reltuples, dirty);
 
 	if (update_relallvisible)
-		SetEffective_relallvisible(pgcform, gtr_info, relallvisible,
-								   &dirty, &gtr_dirty);
+		SetEffectiveAttr(pgcform, gtr_info, relallvisible, relallvisible, dirty);
 
 	if (update_relallfrozen)
-		SetEffective_relallfrozen(pgcform, gtr_info, relallfrozen,
-								  &dirty, &gtr_dirty);
-
-	if (dirty)
-		CatalogTupleUpdate(crel, &ctup->t_self, ctup);
+		SetEffectiveAttr(pgcform, gtr_info, relallfrozen, relallfrozen, dirty);
 
 	/*
-	 * If anything changed in a global temporary relation, do a relcache
-	 * inval, to cause the new values to be loaded, as vac_update_relstats()
-	 * does.
+	 * If anything changed, update pg_class or, for a global temporary
+	 * relation, just do a relcache inval, to cause the new values to be
+	 * loaded, as vac_update_relstats() does.
 	 */
-	if (gtr_dirty)
-		CacheInvalidateRelcacheByRelid(reloid);
+	if (dirty && gtr_info == NULL)
+		CatalogTupleUpdate(crel, &ctup->t_self, ctup);
+	else if (dirty)
+		CacheInvalidateRelcacheByTuple(ctup);
 
 	heap_freetuple(ctup);
 

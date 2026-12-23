@@ -4074,19 +4074,19 @@ RelationSetNewRelfilenumber(Relation relation, char persistence)
 	else
 	{
 		/* Normal case, update the pg_class or GtrInfo (not both) */
-		SetEffective_relfilenode(classform, gtr_info, newrelfilenumber);
+		EffectiveAttr(classform, gtr_info, relfilenode) = newrelfilenumber;
 
 		/* relpages etc. never change for sequences */
 		if (relation->rd_rel->relkind != RELKIND_SEQUENCE)
 		{
 			/* it's empty until further notice */
-			SetEffective_relpages(classform, gtr_info, 0, NULL, NULL);
-			SetEffective_reltuples(classform, gtr_info, -1, NULL, NULL);
-			SetEffective_relallvisible(classform, gtr_info, 0, NULL, NULL);
-			SetEffective_relallfrozen(classform, gtr_info, 0, NULL, NULL);
+			EffectiveAttr(classform, gtr_info, relpages) = 0;
+			EffectiveAttr(classform, gtr_info, reltuples) = -1;
+			EffectiveAttr(classform, gtr_info, relallvisible) = 0;
+			EffectiveAttr(classform, gtr_info, relallfrozen) = 0;
 		}
-		SetEffective_relfrozenxid(classform, gtr_info, freezeXid, NULL, NULL);
-		SetEffective_relminmxid(classform, gtr_info, minmulti, NULL, NULL);
+		EffectiveAttr(classform, gtr_info, relfrozenxid) = freezeXid;
+		EffectiveAttr(classform, gtr_info, relminmxid) = minmulti;
 
 		/* relpersistence can only change for permanent relations */
 		if (gtr_info != NULL)

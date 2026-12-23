@@ -935,7 +935,7 @@ mark_index_clustered(Relation rel, Oid indexOid, bool is_internal)
 				gtr_info = NULL;
 
 			/* this was checked earlier, but let's be real sure */
-			if (!GetEffective_indisvalid(indexForm, gtr_info))
+			if (!EffectiveAttr(indexForm, gtr_info, indisvalid))
 				elog(ERROR, "cannot cluster on invalid index %u", indexOid);
 			indexForm->indisclustered = true;
 			CatalogTupleUpdate(pg_index, &indexTuple->t_self, indexTuple);
@@ -1679,8 +1679,8 @@ copy_table_data(Relation NewHeap, Relation OldHeap, Relation OldIndex,
 	else
 		gtr_info = NULL;
 
-	SetEffective_relpages(relform, gtr_info, num_pages, NULL, NULL);
-	SetEffective_reltuples(relform, gtr_info, num_tuples, NULL, NULL);
+	EffectiveAttr(relform, gtr_info, relpages) = num_pages;
+	EffectiveAttr(relform, gtr_info, reltuples) = num_tuples;
 
 	/*
 	 * Don't update the stats for pg_class (see swap_relation_files), or for a
@@ -2287,7 +2287,7 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 	}
 
 	/* Schedule gtt_frozenxid and gtt_minmxid to be updated at end of xact */
-	UpdateGlobalTempFrozenXids(false);
+	UpdateGlobalTempFrozenXids();
 
 	/*
 	 * Post alter hook for modified relations. The change to r2 is always

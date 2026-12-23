@@ -124,7 +124,6 @@ static void UpdateIndexRelation(Oid indexoid, Oid heapoid,
 								bool isready,
 								char relpersistence);
 static void index_update_stats(Relation rel,
-							   bool isreindex,
 							   bool hasindex,
 							   double reltuples);
 static void IndexCheckExclusion(Relation heapRelation,
@@ -1320,7 +1319,6 @@ index_create(Relation heapRelation,
 		 * having an index.
 		 */
 		index_update_stats(heapRelation,
-						   false,
 						   true,
 						   -1.0);
 		/* Make the above update visible */
@@ -2956,7 +2954,6 @@ FormIndexDatum(IndexInfo *indexInfo,
  * parent relation after CREATE INDEX or REINDEX.  Its rather bizarre API is
  * designed to ensure we can do all the necessary work in just one update.
  *
- * isreindex: recreated a previously-existing index
  * hasindex: set relhasindex to this value
  * reltuples: if >= 0, set reltuples to this value; else no change
  *
@@ -2977,7 +2974,6 @@ FormIndexDatum(IndexInfo *indexInfo,
  */
 static void
 index_update_stats(Relation rel,
-				   bool isreindex,
 				   bool hasindex,
 				   double reltuples)
 {
@@ -3077,12 +3073,12 @@ index_update_stats(Relation rel,
 	 * count, because that would bollix the reltuples/relpages ratio which is
 	 * what's really important.
 	 *
-	 * If this is a reindex on a global temporary table, we don't need to set
-	 * pg_class.relhasindex, and all other fields go in the table's GtrInfo,
-	 * so we only need a read-only copy of the pg_class tuple.  Otherwise, we
-	 * need a writable copy of the pg_class tuple.
+	 * For a global temporary relation, all fields except relhasindex go in
+	 * its GtrInfo, so if relhasindex isn't changing, we only need a read-only
+	 * copy of the pg_class tuple.  Otherwise, we need a writable copy of the
+	 * pg_class tuple.
 	 */
-	if (isreindex && RelationIsGlobalTemp(rel))
+	if (RelationIsGlobalTemp(rel) && rel->rd_rel->relhasindex == hasindex)
 	{
 		pg_class = NULL;
 		tuple = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(relid));
@@ -3119,7 +3115,7 @@ index_update_stats(Relation rel,
 	/* Apply required updates, if any, to copied tuple / gtr_info */
 
 	dirty = false;
-	if (RelationIsValid(pg_class) && rd_rel->relhasindex != hasindex)
+	if (rd_rel->relhasindex != hasindex)
 	{
 		rd_rel->relhasindex = hasindex;
 		dirty = true;
@@ -3127,20 +3123,16 @@ index_update_stats(Relation rel,
 
 	if (update_stats)
 	{
-		SetEffective_relpages(rd_rel, gtr_info, (int32) relpages,
-							  &dirty, NULL);
-		SetEffective_reltuples(rd_rel, gtr_info, (float4) reltuples,
-							   &dirty, NULL);
-		SetEffective_relallvisible(rd_rel, gtr_info, (int32) relallvisible,
-								   &dirty, NULL);
-		SetEffective_relallfrozen(rd_rel, gtr_info, (int32) relallfrozen,
-								  &dirty, NULL);
+		SetEffectiveAttr(rd_rel, gtr_info, relpages, (int32) relpages, dirty);
+		SetEffectiveAttr(rd_rel, gtr_info, reltuples, (float4) reltuples, dirty);
+		SetEffectiveAttr(rd_rel, gtr_info, relallvisible, (int32) relallvisible, dirty);
+		SetEffectiveAttr(rd_rel, gtr_info, relallfrozen, (int32) relallfrozen, dirty);
 	}
 
 	/*
-	 * If anything in pg_class changed, write out the tuple
+	 * If anything changed, write out the tuple, if we're updating pg_class
 	 */
-	if (dirty)
+	if (dirty && RelationIsValid(pg_class))
 	{
 		systable_inplace_update_finish(state, tuple);
 		/* the above sends transactional and immediate cache inval messages */
@@ -3341,11 +3333,11 @@ index_build(Relation heapRelation,
 	 * Update heap and index pg_class rows
 	 */
 	index_update_stats(heapRelation,
-					   isreindex, true,
+					   true,
 					   stats->heap_tuples);
 
 	index_update_stats(indexRelation,
-					   isreindex, false,
+					   false,
 					   stats->index_tuples);
 
 	/* Make the updated catalog row versions visible */
@@ -4076,8 +4068,8 @@ reindex_index(const ReindexStmt *stmt, Oid indexId,
 		else
 			gtr_info = NULL;
 
-		index_bad = (!GetEffective_indisvalid(indexForm, gtr_info) ||
-					 !GetEffective_indisready(indexForm, gtr_info) ||
+		index_bad = (!EffectiveAttr(indexForm, gtr_info, indisvalid) ||
+					 !EffectiveAttr(indexForm, gtr_info, indisready) ||
 					 !indexForm->indislive);
 		if (gtr_info != NULL)
 		{
