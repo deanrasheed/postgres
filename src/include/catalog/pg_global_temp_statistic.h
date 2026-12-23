@@ -139,8 +139,4 @@ DECLARE_UNIQUE_INDEX_PKEY(pg_global_temp_statistic_relid_att_inh_index, 8088, Gl
 
 MAKE_SYSCACHE(GLOBALTEMPSTATRELATTINH, pg_global_temp_statistic_relid_att_inh_index, 128);
 
-/* Is the specified tuple from pg_global_temp_statistic? */
-#define IsGlobalTempStatisticTuple(tuple) \
-	((tuple)->t_tableOid == GlobalTempStatisticRelationId)
-
 #endif							/* PG_GLOBAL_TEMP_STATISTIC_H */

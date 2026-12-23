@@ -695,6 +695,7 @@ static void ATPostAlterTypeParse(Oid oldId, Oid oldRelId, Oid refRelId, Oid owne
 static void RebuildConstraintComment(AlteredTableInfo *tab, AlterTablePass pass,
 									 Oid objid, Relation rel, List *domname,
 									 const char *conname);
+static void CheckGlobalTempConstraintChange(Oid relid, Oid indexOid);
 static void SetGlobalTempTableSpaceAfterRewrite(Oid tableOid,
 												Oid newTableSpace);
 static void TryReuseIndex(Oid oldId, IndexStmt *stmt);
@@ -1925,18 +1926,7 @@ RangeVarCallbackForDropRelation(const RangeVar *rel, Oid relOid, Oid oldRelOid,
 static LOCKMODE
 truncate_lockmode(Oid relid)
 {
-	LOCKMODE	lockmode = AccessExclusiveLock;
-	HeapTuple	tuple;
-
-	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	if (HeapTupleIsValid(tuple))
-	{
-		if (((Form_pg_class) GETSTRUCT(tuple))->relpersistence ==
-			RELPERSISTENCE_GLOBAL_TEMP)
-			lockmode = RowExclusiveLock;
-		ReleaseSysCache(tuple);
-	}
-	return lockmode;
+	return rel_is_global_temp(relid) ? RowExclusiveLock : AccessExclusiveLock;
 }
 
 /*
@@ -4106,6 +4096,23 @@ SetRelationTableSpace(Relation rel,
 }
 
 /*
+ * CheckGlobalTempConstraintChange
+ *		If the specified table is a global temporary table, raise an error if
+ *		any other session has data in it, or in the specified index, if any.
+ */
+static void
+CheckGlobalTempConstraintChange(Oid relid, Oid indexOid)
+{
+	if (rel_is_global_temp(relid) &&
+		(OtherSessionHasGlobalTempData(relid) ||
+		 (OidIsValid(indexOid) && OtherSessionHasGlobalTempData(indexOid))))
+		ereport(ERROR,
+				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				errmsg("cannot add or alter constraints of global temporary table \"%s\" because it is being used in another session",
+					   get_rel_name(relid)));
+}
+
+/*
  * SetGlobalTempTableSpaceAfterRewrite
  *		Set the tablespace in pg_class of a global temporary table that has
  *		just been rewritten into a new tablespace, and of its TOAST table and
@@ -4120,39 +4127,22 @@ SetRelationTableSpace(Relation rel,
 static void
 SetGlobalTempTableSpaceAfterRewrite(Oid tableOid, Oid newTableSpace)
 {
-	Relation	rel;
-	Oid			reltoastrelid;
-	List	   *reltoastidxids = NIL;
-	ListCell   *lc;
+	List	   *relids = list_make1_oid(tableOid);
 
-	rel = relation_open(tableOid, NoLock);
-	Assert(RelationIsGlobalTemp(rel));
-	reltoastrelid = rel->rd_rel->reltoastrelid;
-	if (CheckRelationTableSpaceMove(rel, newTableSpace))
-		SetRelationTableSpace(rel, newTableSpace, InvalidRelFileNumber);
-	relation_close(rel, NoLock);
-
-	if (OidIsValid(reltoastrelid))
+	/* The list grows, as we add any TOAST table, and then its indexes */
+	foreach_oid(relid, relids)
 	{
-		Relation	toastRel = relation_open(reltoastrelid,
-											 AccessExclusiveLock);
+		Relation	rel = relation_open(relid, AccessExclusiveLock);
 
-		reltoastidxids = RelationGetIndexList(toastRel);
-		if (CheckRelationTableSpaceMove(toastRel, newTableSpace))
-			SetRelationTableSpace(toastRel, newTableSpace,
-								  InvalidRelFileNumber);
-		relation_close(toastRel, NoLock);
-	}
+		Assert(RelationIsGlobalTemp(rel));
+		if (OidIsValid(rel->rd_rel->reltoastrelid))
+			relids = lappend_oid(relids, rel->rd_rel->reltoastrelid);
+		if (rel->rd_rel->relkind == RELKIND_TOASTVALUE)
+			relids = list_concat(relids, RelationGetIndexList(rel));
 
-	foreach(lc, reltoastidxids)
-	{
-		Relation	indexRel = relation_open(lfirst_oid(lc),
-											 AccessExclusiveLock);
-
-		if (CheckRelationTableSpaceMove(indexRel, newTableSpace))
-			SetRelationTableSpace(indexRel, newTableSpace,
-								  InvalidRelFileNumber);
-		relation_close(indexRel, NoLock);
+		if (CheckRelationTableSpaceMove(rel, newTableSpace))
+			SetRelationTableSpace(rel, newTableSpace, InvalidRelFileNumber);
+		relation_close(rel, NoLock);
 	}
 
 	CommandCounterIncrement();
@@ -6460,13 +6450,7 @@ ATRewriteTables(AlterTableStmt *parsetree, List **wqueue, LOCKMODE lockmode,
 			if (tab->constraints != NIL || tab->verify_new_notnull ||
 				tab->partition_constraint != NULL)
 			{
-				if (tab->oldrelpersistence == RELPERSISTENCE_GLOBAL_TEMP &&
-					OtherSessionHasGlobalTempData(tab->relid))
-					ereport(ERROR,
-							errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							errmsg("cannot add or alter constraints of global temporary table \"%s\" because it is being used in another session",
-								   get_rel_name(tab->relid)));
-
+				CheckGlobalTempConstraintChange(tab->relid, InvalidOid);
 				ATRewriteTable(tab, InvalidOid);
 			}
 
@@ -10742,12 +10726,8 @@ ATExecAddIndex(AlteredTableInfo *tab, Relation rel,
 	 * 3, and ATRewriteTables() will make a similar check, so leave it to that
 	 * to report the error.
 	 */
-	if (RelationIsGlobalTemp(rel) && tab->rewrite == 0 &&
-		OtherSessionHasGlobalTempData(RelationGetRelid(rel)))
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot add or alter constraints of global temporary table \"%s\" because it is being used in another session",
-					   RelationGetRelationName(rel)));
+	if (tab->rewrite == 0)
+		CheckGlobalTempConstraintChange(RelationGetRelid(rel), InvalidOid);
 
 	/* suppress schema rights check when rebuilding existing index */
 	check_rights = !is_rebuild;
@@ -10862,13 +10842,7 @@ ATExecAddIndexConstraint(AlteredTableInfo *tab, Relation rel,
 	 * it is initialized, this check is conservative: it fails if any other
 	 * session has opened the index at all.
 	 */
-	if (RelationIsGlobalTemp(rel) &&
-		(OtherSessionHasGlobalTempData(RelationGetRelid(rel)) ||
-		 OtherSessionHasGlobalTempData(index_oid)))
-		ereport(ERROR,
-				errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				errmsg("cannot add or alter constraints of global temporary table \"%s\" because it is being used in another session",
-					   RelationGetRelationName(rel)));
+	CheckGlobalTempConstraintChange(RelationGetRelid(rel), index_oid);
 
 	indexRel = index_open(index_oid, AccessShareLock);
 

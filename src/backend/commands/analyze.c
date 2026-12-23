@@ -45,6 +45,7 @@
 #include "pgstat.h"
 #include "statistics/extended_stats_internal.h"
 #include "statistics/statistics.h"
+#include "statistics/stat_utils.h"
 #include "storage/bufmgr.h"
 #include "storage/procarray.h"
 #include "utils/attoptcache.h"
@@ -104,35 +105,6 @@ static Datum ind_fetch_func(VacAttrStatsP stats, int rownum, bool *isNull);
 
 
 /*
- * analyze_lockmode
- *
- * Choose the lock mode used by ANALYZE for a relation: AccessShareLock for
- * a global temporary table, whose statistics are private to this session,
- * otherwise ShareUpdateExclusiveLock.  The relation may have been dropped
- * concurrently, in which case the lock mode doesn't matter much, since
- * vacuum_open_relation() will skip it.
- */
-static LOCKMODE
-analyze_lockmode(Oid relid)
-{
-	HeapTuple	tuple;
-	LOCKMODE	lockmode = ShareUpdateExclusiveLock;
-
-	if (!OidIsValid(relid))
-		return lockmode;
-
-	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	if (HeapTupleIsValid(tuple))
-	{
-		if (((Form_pg_class) GETSTRUCT(tuple))->relpersistence ==
-			RELPERSISTENCE_GLOBAL_TEMP)
-			lockmode = AccessShareLock;
-		ReleaseSysCache(tuple);
-	}
-	return lockmode;
-}
-
-/*
  *	analyze_rel() -- analyze one relation
  *
  * relid identifies the relation to analyze.  If relation is supplied, use
@@ -180,7 +152,8 @@ analyze_rel(Oid relid, RangeVar *relation,
 	 *
 	 * Make sure to generate only logs for ANALYZE in this case.
 	 */
-	lockmode = analyze_lockmode(relid);
+	lockmode = rel_is_global_temp(relid) ? AccessShareLock :
+		ShareUpdateExclusiveLock;
 	onerel = vacuum_open_relation(relid, relation, params->options & ~(VACOPT_VACUUM),
 								  params->log_analyze_min_duration >= 0,
 								  lockmode);
@@ -1989,18 +1962,7 @@ update_attstats(Oid relid, bool inh, int natts, VacAttrStats **vacattrstats)
 	if (natts <= 0)
 		return;					/* nothing to do */
 
-	if (rel_is_global_temp(relid))
-	{
-		/* Record the attribute version (and delete any stale stats) */
-		SetGlobalTempRelationStatsVersion(relid);
-		sd = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
-		cacheId = GLOBALTEMPSTATRELATTINH;
-	}
-	else
-	{
-		sd = table_open(StatisticRelationId, RowExclusiveLock);
-		cacheId = STATRELATTINH;
-	}
+	sd = open_pg_statistic(relid, true, &cacheId);
 
 	for (attno = 0; attno < natts; attno++)
 	{

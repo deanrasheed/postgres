@@ -276,18 +276,7 @@ upsert_pg_statistic_ext_data(Oid relid, const Datum *values,
 	HeapTuple	stxdtup;
 	HeapTuple	newtup;
 
-	if (rel_is_global_temp(relid))
-	{
-		pg_stextdata = table_open(GlobalTempStatisticExtDataRelationId,
-								  RowExclusiveLock);
-		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
-	}
-	else
-	{
-		pg_stextdata = table_open(StatisticExtDataRelationId,
-								  RowExclusiveLock);
-		cacheId = STATEXTDATASTXOID;
-	}
+	pg_stextdata = open_pg_statistic_ext_data(relid, true, &cacheId);
 
 	stxdtup = SearchSysCache2(cacheId,
 							  values[Anum_pg_statistic_ext_data_stxoid - 1],
@@ -1736,16 +1725,9 @@ delete_pg_statistic_ext_data(Oid relid, Oid stxoid, bool inherited)
 	HeapTuple	oldtup;
 	bool		result = false;
 
-	if (rel_is_global_temp(relid))
-	{
-		sed = table_open(GlobalTempStatisticExtDataRelationId, RowExclusiveLock);
-		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
-	}
-	else
-	{
-		sed = table_open(StatisticExtDataRelationId, RowExclusiveLock);
-		cacheId = STATEXTDATASTXOID;
-	}
+	sed = open_pg_statistic_ext_data(relid, false, &cacheId);
+	if (sed == NULL)
+		return false;
 
 	/* Is there already a pg_statistic_ext_data tuple for this attribute? */
 	oldtup = SearchSysCache2(cacheId,

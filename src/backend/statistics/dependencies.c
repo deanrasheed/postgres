@@ -686,22 +686,16 @@ dependency_is_fully_matched(MVDependency *dependency, Bitmapset *attnums)
 MVDependencies *
 statext_dependencies_load(Oid relid, Oid mvoid, bool inh)
 {
-	SysCacheIdentifier cacheId;
 	MVDependencies *result;
 	bool		isnull;
 	Datum		deps;
 	HeapTuple	htup;
 
-	cacheId = rel_is_global_temp(relid) ?
-		GLOBALTEMPSTATEXTDATASTXOID : STATEXTDATASTXOID;
-
-	htup = SearchSysCache2(cacheId,
-						   ObjectIdGetDatum(mvoid),
-						   BoolGetDatum(inh));
+	htup = get_ext_stats_data_tuple(relid, mvoid, inh);
 	if (!HeapTupleIsValid(htup))
 		elog(ERROR, "cache lookup failed for statistics object %u", mvoid);
 
-	deps = SysCacheGetAttr(cacheId, htup,
+	deps = SysCacheGetAttr(STATEXTDATASTXOID, htup,
 						   Anum_pg_statistic_ext_data_stxddependencies, &isnull);
 	if (isnull)
 		elog(ERROR,

@@ -35,6 +35,7 @@
 #include "postmaster/autovacuum.h"
 #include "rewrite/rewriteHandler.h"
 #include "statistics/extended_stats_internal.h"
+#include "statistics/stat_utils.h"
 #include "statistics/statistics.h"
 #include "storage/lmgr.h"
 #include "utils/acl.h"
@@ -850,16 +851,12 @@ statext_store(Oid relid, Oid statOid, bool inh,
 			  MCVList *mcv, Datum exprs, VacAttrStats **stats)
 {
 	Relation	pg_stextdata;
+	SysCacheIdentifier cacheId;
 	HeapTuple	stup;
 	Datum		values[Natts_pg_statistic_ext_data];
 	bool		nulls[Natts_pg_statistic_ext_data];
 
-	if (rel_is_global_temp(relid))
-		pg_stextdata = table_open(GlobalTempStatisticExtDataRelationId,
-								  RowExclusiveLock);
-	else
-		pg_stextdata = table_open(StatisticExtDataRelationId,
-								  RowExclusiveLock);
+	pg_stextdata = open_pg_statistic_ext_data(relid, true, &cacheId);
 
 	memset(nulls, true, sizeof(nulls));
 	memset(values, 0, sizeof(values));
@@ -2419,7 +2416,6 @@ serialize_expr_stats(AnlExprData *exprdata, int nexprs)
 HeapTuple
 statext_expressions_load(Oid relid, Oid stxoid, bool inh, int idx)
 {
-	SysCacheIdentifier cacheId;
 	bool		isnull;
 	Datum		value;
 	HeapTuple	htup;
@@ -2428,15 +2424,11 @@ statext_expressions_load(Oid relid, Oid stxoid, bool inh, int idx)
 	HeapTupleData tmptup;
 	HeapTuple	tup;
 
-	cacheId = rel_is_global_temp(relid) ?
-		GLOBALTEMPSTATEXTDATASTXOID : STATEXTDATASTXOID;
-
-	htup = SearchSysCache2(cacheId,
-						   ObjectIdGetDatum(stxoid), BoolGetDatum(inh));
+	htup = get_ext_stats_data_tuple(relid, stxoid, inh);
 	if (!HeapTupleIsValid(htup))
 		elog(ERROR, "cache lookup failed for statistics object %u", stxoid);
 
-	value = SysCacheGetAttr(cacheId, htup,
+	value = SysCacheGetAttr(STATEXTDATASTXOID, htup,
 							Anum_pg_statistic_ext_data_stxdexpr, &isnull);
 	if (isnull)
 		elog(ERROR,

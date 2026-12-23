@@ -158,21 +158,16 @@ statext_ndistinct_build(double totalrows, StatsBuildData *data)
 MVNDistinct *
 statext_ndistinct_load(Oid relid, Oid mvoid, bool inh)
 {
-	SysCacheIdentifier cacheId;
 	MVNDistinct *result;
 	bool		isnull;
 	Datum		ndist;
 	HeapTuple	htup;
 
-	cacheId = rel_is_global_temp(relid) ?
-		GLOBALTEMPSTATEXTDATASTXOID : STATEXTDATASTXOID;
-
-	htup = SearchSysCache2(cacheId,
-						   ObjectIdGetDatum(mvoid), BoolGetDatum(inh));
+	htup = get_ext_stats_data_tuple(relid, mvoid, inh);
 	if (!HeapTupleIsValid(htup))
 		elog(ERROR, "cache lookup failed for statistics object %u", mvoid);
 
-	ndist = SysCacheGetAttr(cacheId, htup,
+	ndist = SysCacheGetAttr(STATEXTDATASTXOID, htup,
 							Anum_pg_statistic_ext_data_stxdndistinct, &isnull);
 	if (isnull)
 		elog(ERROR,

@@ -5043,6 +5043,7 @@ RelationGetIndexList(Relation relation)
 	{
 		Form_pg_index index = (Form_pg_index) GETSTRUCT(htup);
 		bool		indisvalid;
+		GtrInfo    *gtr_info;
 
 		/*
 		 * Ignore any indexes that are currently being dropped.  This will
@@ -5069,15 +5070,8 @@ RelationGetIndexList(Relation relation)
 		/*
 		 * Global temporary indexes may override indisvalid locally.
 		 */
-		indisvalid = index->indisvalid;
-		if (RelationIsGlobalTemp(relation))
-		{
-			GtrInfo    *gtr_info;
-
-			gtr_info = GetGlobalTempRelationInfo(index->indexrelid);
-			if (gtr_info != NULL)
-				indisvalid = gtr_info->indisvalid;
-		}
+		gtr_info = GetGlobalTempRelationInfo(index->indexrelid);
+		indisvalid = EffectiveAttr(index, gtr_info, indisvalid);
 
 		/*
 		 * Remember primary key index, if any.  For regular tables we do this

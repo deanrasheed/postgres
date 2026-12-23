@@ -70,6 +70,7 @@
 #include "parser/parsetree.h"
 #include "partitioning/partdesc.h"
 #include "pgstat.h"
+#include "statistics/stat_utils.h"
 #include "storage/lmgr.h"
 #include "storage/predicate.h"
 #include "utils/array.h"
@@ -3900,30 +3901,15 @@ void
 RemoveStatistics(Oid relid, AttrNumber attnum)
 {
 	Relation	pgstatistic;
-	Oid			relidAttnumInhIndexId;
+	SysCacheIdentifier cacheId;
 	SysScanDesc scan;
 	ScanKeyData key[2];
 	int			nkeys;
 	HeapTuple	tuple;
 
-	if (rel_is_global_temp(relid))
-	{
-		/*
-		 * If this session has never used pg_global_temp_statistic, it has no
-		 * statistics to remove, and opening it would needlessly create local
-		 * storage for it.
-		 */
-		if (GetGlobalTempRelationInfo(GlobalTempStatisticRelationId) == NULL)
-			return;
-
-		pgstatistic = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
-		relidAttnumInhIndexId = GlobalTempStatisticRelidAttnumInhIndexId;
-	}
-	else
-	{
-		pgstatistic = table_open(StatisticRelationId, RowExclusiveLock);
-		relidAttnumInhIndexId = StatisticRelidAttnumInhIndexId;
-	}
+	pgstatistic = open_pg_statistic(relid, false, &cacheId);
+	if (pgstatistic == NULL)
+		return;
 
 	ScanKeyInit(&key[0],
 				Anum_pg_statistic_starelid,
@@ -3941,8 +3927,11 @@ RemoveStatistics(Oid relid, AttrNumber attnum)
 		nkeys = 2;
 	}
 
-	scan = systable_beginscan(pgstatistic, relidAttnumInhIndexId, true,
-							  NULL, nkeys, key);
+	scan = systable_beginscan(pgstatistic,
+							  cacheId == STATRELATTINH ?
+							  StatisticRelidAttnumInhIndexId :
+							  GlobalTempStatisticRelidAttnumInhIndexId,
+							  true, NULL, nkeys, key);
 
 	/* we must loop even when attnum != 0, in case of inherited stats */
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))

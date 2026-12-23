@@ -29,6 +29,7 @@
 #include "catalog/pg_constraint.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_global_temp_statistic.h"
+#include "catalog/pg_global_temp_statistic_ext_data.h"
 #include "catalog/pg_index.h"
 #include "catalog/pg_language.h"
 #include "catalog/pg_namespace.h"
@@ -3509,7 +3510,8 @@ getSubscriptingRoutines(Oid typid, Oid *typelemp)
  *	  temporary relation, this is this session's tuple from
  *	  pg_global_temp_statistic, provided that this session's statistics for
  *	  the relation are still valid (see GlobalTempRelationStatsAreValid()).
- *	  For any other relation, it is the tuple from pg_statistic.
+ *	  For any other relation, it is the tuple from pg_statistic.  These have
+ *	  identical columns, so callers need not care which it is.
  *
  *	  Returns NULL if there is no (usable) statistics tuple.  Otherwise, the
  *	  result should be released with ReleaseSysCache().
@@ -3539,6 +3541,35 @@ get_column_stats_tuple(Oid relid, AttrNumber attnum, bool inh)
 	return SearchSysCache3(STATRELATTINH,
 						   ObjectIdGetDatum(relid),
 						   Int16GetDatum(attnum),
+						   BoolGetDatum(inh));
+}
+
+/*
+ * get_ext_stats_data_tuple
+ *
+ *	  Look up the data tuple for an extended statistics object on a relation.
+ *	  For a global temporary relation, this is this session's tuple from
+ *	  pg_global_temp_statistic_ext_data, otherwise it is the tuple from
+ *	  pg_statistic_ext_data.  These have identical columns.
+ *
+ *	  Returns NULL if there is no such tuple.  Otherwise, the result should be
+ *	  released with ReleaseSysCache().
+ */
+HeapTuple
+get_ext_stats_data_tuple(Oid relid, Oid stxoid, bool inh)
+{
+	SysCacheIdentifier cacheId = STATEXTDATASTXOID;
+
+	if (rel_is_global_temp(relid))
+	{
+		/* As above, there is nothing to find if we have never used it */
+		if (GetGlobalTempRelationInfo(GlobalTempStatisticExtDataRelationId) == NULL)
+			return NULL;
+		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
+	}
+
+	return SearchSysCache2(cacheId,
+						   ObjectIdGetDatum(stxoid),
 						   BoolGetDatum(inh));
 }
 
@@ -3658,9 +3689,7 @@ get_attstatsslot(AttStatsSlot *sslot, HeapTuple statstuple,
 
 	if (flags & ATTSTATSSLOT_VALUES)
 	{
-		val = SysCacheGetAttrNotNull(IsGlobalTempStatisticTuple(statstuple) ?
-									 GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-									 statstuple,
+		val = SysCacheGetAttrNotNull(STATRELATTINH, statstuple,
 									 Anum_pg_statistic_stavalues1 + i);
 
 		/*
@@ -3705,9 +3734,7 @@ get_attstatsslot(AttStatsSlot *sslot, HeapTuple statstuple,
 
 	if (flags & ATTSTATSSLOT_NUMBERS)
 	{
-		val = SysCacheGetAttrNotNull(IsGlobalTempStatisticTuple(statstuple) ?
-									 GLOBALTEMPSTATRELATTINH : STATRELATTINH,
-									 statstuple,
+		val = SysCacheGetAttrNotNull(STATRELATTINH, statstuple,
 									 Anum_pg_statistic_stanumbers1 + i);
 
 		/*

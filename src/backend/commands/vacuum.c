@@ -59,6 +59,7 @@
 #include "utils/fmgroids.h"
 #include "utils/guc.h"
 #include "utils/guc_hooks.h"
+#include "utils/lsyscache.h"
 #include "utils/injection_point.h"
 #include "utils/inval.h"
 #include "utils/memutils.h"
@@ -2280,18 +2281,8 @@ vacuum_rel(Oid relid, RangeVar *relation, VacuumParams params,
 	 * relation, which is safe because a relation's persistence can never
 	 * change to or from global temporary.
 	 */
-	if (lmode == AccessExclusiveLock && OidIsValid(relid))
-	{
-		HeapTuple	classtup = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-
-		if (HeapTupleIsValid(classtup))
-		{
-			if (((Form_pg_class) GETSTRUCT(classtup))->relpersistence ==
-				RELPERSISTENCE_GLOBAL_TEMP)
-				lmode = ShareUpdateExclusiveLock;
-			ReleaseSysCache(classtup);
-		}
-	}
+	if (lmode == AccessExclusiveLock && rel_is_global_temp(relid))
+		lmode = ShareUpdateExclusiveLock;
 
 	/* open the relation and get the appropriate lock on it */
 	rel = vacuum_open_relation(relid, relation, params.options,

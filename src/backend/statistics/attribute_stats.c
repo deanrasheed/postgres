@@ -365,18 +365,7 @@ attribute_statistics_update_internal(Oid reloid,
 
 	fmgr_info(F_ARRAY_IN, &array_in_fn);
 
-	if (rel_is_global_temp(reloid))
-	{
-		/* Record the attribute version (and delete any stale stats) */
-		SetGlobalTempRelationStatsVersion(reloid);
-		starel = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
-		cacheId = GLOBALTEMPSTATRELATTINH;
-	}
-	else
-	{
-		starel = table_open(StatisticRelationId, RowExclusiveLock);
-		cacheId = STATRELATTINH;
-	}
+	starel = open_pg_statistic(reloid, true, &cacheId);
 
 	statup = SearchSysCache3(cacheId, ObjectIdGetDatum(reloid), Int16GetDatum(attnum), BoolGetDatum(inherited));
 
@@ -633,16 +622,9 @@ delete_pg_statistic(Oid reloid, AttrNumber attnum, bool stainherit)
 	bool		result = false;
 	SysCacheIdentifier cacheId;
 
-	if (rel_is_global_temp(reloid))
-	{
-		sd = table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
-		cacheId = GLOBALTEMPSTATRELATTINH;
-	}
-	else
-	{
-		sd = table_open(StatisticRelationId, RowExclusiveLock);
-		cacheId = STATRELATTINH;
-	}
+	sd = open_pg_statistic(reloid, false, &cacheId);
+	if (sd == NULL)
+		return false;
 
 	/* Is there already a pg_statistic tuple for this attribute? */
 	oldtup = SearchSysCache3(cacheId,

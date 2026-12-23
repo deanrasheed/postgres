@@ -2268,10 +2268,8 @@ describeOneTableDetails(const char *schemaname,
 
 		if (pset.sversion >= 200000)
 			appendPQExpBufferStr(&buf,
-								 "CASE WHEN c.relpersistence = "
-								 CppAsString2(RELPERSISTENCE_GLOBAL_TEMP)
-								 " THEN COALESCE((pg_catalog.pg_global_temp_index_info(c.oid)).indisvalid,"
-								 " i.indisvalid) ELSE i.indisvalid END,\n");
+								 "COALESCE((pg_catalog.pg_global_temp_index_info(c.oid)).indisvalid,"
+								 " i.indisvalid) AS indisvalid,\n");
 		else
 			appendPQExpBufferStr(&buf, "i.indisvalid,\n");
 
@@ -2397,10 +2395,8 @@ describeOneTableDetails(const char *schemaname,
 								 "i.indisclustered, ");
 			if (pset.sversion >= 200000)
 				appendPQExpBufferStr(&buf,
-									 "CASE WHEN c2.relpersistence = "
-									 CppAsString2(RELPERSISTENCE_GLOBAL_TEMP)
-									 " THEN COALESCE((pg_catalog.pg_global_temp_index_info(c2.oid)).indisvalid,"
-									 " i.indisvalid) ELSE i.indisvalid END, ");
+									 "COALESCE((pg_catalog.pg_global_temp_index_info(c2.oid)).indisvalid,"
+									 " i.indisvalid) AS indisvalid, ");
 			else
 				appendPQExpBufferStr(&buf, "i.indisvalid, ");
 			appendPQExpBufferStr(&buf,

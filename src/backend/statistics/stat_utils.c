@@ -18,12 +18,17 @@
 
 #include "access/htup_details.h"
 #include "access/relation.h"
+#include "access/table.h"
+#include "catalog/global_temp.h"
 #include "catalog/index.h"
 #include "catalog/namespace.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_collation.h"
 #include "catalog/pg_database.h"
+#include "catalog/pg_global_temp_statistic.h"
+#include "catalog/pg_global_temp_statistic_ext_data.h"
 #include "catalog/pg_statistic.h"
+#include "catalog/pg_statistic_ext_data.h"
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "nodes/nodeFuncs.h"
@@ -863,4 +868,58 @@ statatt_check_bounds_histogram(Datum arrayval)
 	}
 
 	return true;
+}
+
+/*
+ * Open the catalog holding a relation's per-column statistics:
+ * pg_global_temp_statistic, if it is a global temporary relation, otherwise
+ * pg_statistic.  These have identical columns.  *cacheId is set to the
+ * corresponding syscache.
+ *
+ * If will_store is true, the caller is about to store statistics for the
+ * relation.  Otherwise, returns NULL if there cannot be any statistics for the
+ * relation, because it is a global temporary relation and this session has
+ * never used pg_global_temp_statistic.  (Opening it would needlessly create
+ * local storage for it.)
+ */
+Relation
+open_pg_statistic(Oid relid, bool will_store, SysCacheIdentifier *cacheId)
+{
+	if (!rel_is_global_temp(relid))
+	{
+		*cacheId = STATRELATTINH;
+		return table_open(StatisticRelationId, RowExclusiveLock);
+	}
+
+	/* Record the attribute version (and delete any stale stats) */
+	if (will_store)
+		SetGlobalTempRelationStatsVersion(relid);
+	else if (GetGlobalTempRelationInfo(GlobalTempStatisticRelationId) == NULL)
+		return NULL;
+
+	*cacheId = GLOBALTEMPSTATRELATTINH;
+	return table_open(GlobalTempStatisticRelationId, RowExclusiveLock);
+}
+
+/*
+ * As above, but for the catalog holding the data for extended statistics
+ * objects on a relation: pg_global_temp_statistic_ext_data or
+ * pg_statistic_ext_data.
+ */
+Relation
+open_pg_statistic_ext_data(Oid relid, bool will_store,
+						   SysCacheIdentifier *cacheId)
+{
+	if (!rel_is_global_temp(relid))
+	{
+		*cacheId = STATEXTDATASTXOID;
+		return table_open(StatisticExtDataRelationId, RowExclusiveLock);
+	}
+
+	if (!will_store &&
+		GetGlobalTempRelationInfo(GlobalTempStatisticExtDataRelationId) == NULL)
+		return NULL;
+
+	*cacheId = GLOBALTEMPSTATEXTDATASTXOID;
+	return table_open(GlobalTempStatisticExtDataRelationId, RowExclusiveLock);
 }

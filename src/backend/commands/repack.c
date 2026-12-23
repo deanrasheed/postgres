@@ -509,18 +509,7 @@ RepackLockLevel(bool concurrent, bool global_temp)
 static LOCKMODE
 RepackLockLevelForRelid(Oid relid, bool concurrent)
 {
-	bool		global_temp = false;
-	HeapTuple	tuple;
-
-	tuple = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
-	if (HeapTupleIsValid(tuple))
-	{
-		global_temp = ((Form_pg_class) GETSTRUCT(tuple))->relpersistence ==
-			RELPERSISTENCE_GLOBAL_TEMP;
-		ReleaseSysCache(tuple);
-	}
-
-	return RepackLockLevel(concurrent, global_temp);
+	return RepackLockLevel(concurrent, rel_is_global_temp(relid));
 }
 
 /*

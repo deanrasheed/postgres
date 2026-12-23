@@ -555,20 +555,16 @@ build_column_frequencies(SortItem *groups, int ngroups,
 MCVList *
 statext_mcv_load(Oid relid, Oid mvoid, bool inh)
 {
-	SysCacheIdentifier cacheId;
 	MCVList    *result;
 	bool		isnull;
 	Datum		mcvlist;
 	HeapTuple	htup;
 
-	cacheId = rel_is_global_temp(relid) ?
-		GLOBALTEMPSTATEXTDATASTXOID : STATEXTDATASTXOID;
-
-	htup = SearchSysCache2(cacheId, ObjectIdGetDatum(mvoid), BoolGetDatum(inh));
+	htup = get_ext_stats_data_tuple(relid, mvoid, inh);
 	if (!HeapTupleIsValid(htup))
 		elog(ERROR, "cache lookup failed for statistics object %u", mvoid);
 
-	mcvlist = SysCacheGetAttr(cacheId, htup,
+	mcvlist = SysCacheGetAttr(STATEXTDATASTXOID, htup,
 							  Anum_pg_statistic_ext_data_stxdmcv, &isnull);
 
 	if (isnull)

@@ -689,17 +689,11 @@ UpdateIndexRelation(Oid indexoid,
 
 	/*
 	 * For an index on a global temporary table, RegisterGlobalTempRelation()
-	 * will have marked the index as valid and ready.  If that's not actually
-	 * the case, fix it now.
+	 * will have marked the index as valid and ready.  It is always ready, but
+	 * if it's not actually valid, fix that now.
 	 */
-	if (relpersistence == RELPERSISTENCE_GLOBAL_TEMP && (!isvalid || !isready))
-	{
-		GtrInfo    *gtr_info;
-
-		gtr_info = GetGlobalTempRelationInfoForUpdate(indexoid);
-		gtr_info->indisvalid = isvalid;
-		gtr_info->indisready = isready;
-	}
+	if (relpersistence == RELPERSISTENCE_GLOBAL_TEMP && !isvalid)
+		GetGlobalTempRelationInfoForUpdate(indexoid)->indisvalid = false;
 }
 
 

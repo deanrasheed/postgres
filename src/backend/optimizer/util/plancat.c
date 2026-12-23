@@ -1665,27 +1665,10 @@ get_relation_statistics_worker(Oid relid, List **stainfos, RelOptInfo *rel,
 							   Oid statOid, bool inh,
 							   Bitmapset *keys, List *exprs)
 {
-	SysCacheIdentifier cacheId;
 	Form_pg_statistic_ext_data dataForm;
 	HeapTuple	dtup;
 
-	if (rel_is_global_temp(relid))
-	{
-		/*
-		 * If this session has never used pg_global_temp_statistic_ext_data,
-		 * there is nothing to find, and looking would needlessly create local
-		 * storage for it.
-		 */
-		if (GetGlobalTempRelationInfo(GlobalTempStatisticExtDataRelationId) == NULL)
-			return;
-
-		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
-	}
-	else
-		cacheId = STATEXTDATASTXOID;
-
-	dtup = SearchSysCache2(cacheId,
-						   ObjectIdGetDatum(statOid), BoolGetDatum(inh));
+	dtup = get_ext_stats_data_tuple(relid, statOid, inh);
 	if (!HeapTupleIsValid(dtup))
 		return;
 

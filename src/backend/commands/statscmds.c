@@ -35,6 +35,7 @@
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "statistics/statistics.h"
+#include "statistics/stat_utils.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/inval.h"
@@ -811,24 +812,9 @@ RemoveStatisticsDataById(Oid relid, Oid statsOid, bool inh)
 	SysCacheIdentifier cacheId;
 	HeapTuple	tup;
 
-	if (rel_is_global_temp(relid))
-	{
-		/*
-		 * If this session has never used pg_global_temp_statistic_ext_data,
-		 * it has no data to remove, and opening it would needlessly create
-		 * local storage for it.
-		 */
-		if (GetGlobalTempRelationInfo(GlobalTempStatisticExtDataRelationId) == NULL)
-			return;
-
-		relation = table_open(GlobalTempStatisticExtDataRelationId, RowExclusiveLock);
-		cacheId = GLOBALTEMPSTATEXTDATASTXOID;
-	}
-	else
-	{
-		relation = table_open(StatisticExtDataRelationId, RowExclusiveLock);
-		cacheId = STATEXTDATASTXOID;
-	}
+	relation = open_pg_statistic_ext_data(relid, false, &cacheId);
+	if (relation == NULL)
+		return;
 
 	tup = SearchSysCache2(cacheId, ObjectIdGetDatum(statsOid),
 						  BoolGetDatum(inh));
