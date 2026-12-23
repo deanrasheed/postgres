@@ -2430,12 +2430,24 @@ get_rel_oncommit(Oid relid)
 /*
  * rel_is_global_temp
  *
- *		Returns true if the given relation is a global temporary relation.
+ *		Returns true if the given relation is a global temporary relation, or
+ *		false if it is not, or it doesn't exist.
  */
 bool
 rel_is_global_temp(Oid relid)
 {
-	return get_rel_persistence(relid) == RELPERSISTENCE_GLOBAL_TEMP;
+	HeapTuple	tp;
+	bool		result = false;
+
+	tp = SearchSysCache1(RELOID, ObjectIdGetDatum(relid));
+	if (HeapTupleIsValid(tp))
+	{
+		result = (((Form_pg_class) GETSTRUCT(tp))->relpersistence ==
+				  RELPERSISTENCE_GLOBAL_TEMP);
+		ReleaseSysCache(tp);
+	}
+
+	return result;
 }
 
 /*

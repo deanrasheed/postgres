@@ -2137,12 +2137,9 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 				relform2;
 	GtrInfo    *gtr_info1,
 			   *gtr_info2;
-	RelFileLocator rlocator2;
 	Relation	rel1,
 				rel2;
-	Oid			swaptemp;
-	int32		swap_int32;
-	float4		swap_float4;
+	GtrInfo		swaptemp;
 
 	reltup1 = SearchSysCacheCopy1(RELOID, ObjectIdGetDatum(r1));
 	if (!HeapTupleIsValid(reltup1))
@@ -2169,26 +2166,19 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 	 * might not have been used yet, e.g., if this session has never stored
 	 * any values in the TOAST table.
 	 */
-	relation_close(relation_open(r1, NoLock), NoLock);
-	relation_close(relation_open(r2, NoLock), NoLock);
+	rel1 = relation_open(r1, NoLock);
+	rel2 = relation_open(r2, NoLock);
 
 	gtr_info1 = GetGlobalTempRelationInfoForUpdate(r1);
 	gtr_info2 = GetGlobalTempRelationInfoForUpdate(r2);
 
-	/* Remember the location of r2's storage, which r1 is taking over */
-	rlocator2.spcOid = OidIsValid(gtr_info2->reltablespace) ?
-		gtr_info2->reltablespace : MyDatabaseTableSpace;
-	rlocator2.dbOid = MyDatabaseId;
-	rlocator2.relNumber = gtr_info2->relfilenode;
-
-	/* Swap the session-local relfilenodes and reltablespaces */
-	swaptemp = gtr_info1->relfilenode;
-	gtr_info1->relfilenode = gtr_info2->relfilenode;
-	gtr_info2->relfilenode = swaptemp;
-
-	swaptemp = gtr_info1->reltablespace;
-	gtr_info1->reltablespace = gtr_info2->reltablespace;
-	gtr_info2->reltablespace = swaptemp;
+	/*
+	 * Swap the session-local relfilenodes and reltablespaces, and the size
+	 * statistics too, since the new rel has freshly-updated stats.
+	 */
+	swaptemp = *gtr_info1;
+	COPY_PG_CLASS_GTR_INFO(gtr_info2, gtr_info1);
+	COPY_PG_CLASS_GTR_INFO(&swaptemp, gtr_info2);
 
 	/* Set rel1's frozen Xid and minimum MultiXid */
 	if (relform1->relkind != RELKIND_INDEX)
@@ -2199,23 +2189,6 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 		gtr_info1->relminmxid = cutoffMulti;
 	}
 
-	/* Swap size statistics too, since new rel has freshly-updated stats */
-	swap_int32 = gtr_info1->relpages;
-	gtr_info1->relpages = gtr_info2->relpages;
-	gtr_info2->relpages = swap_int32;
-
-	swap_float4 = gtr_info1->reltuples;
-	gtr_info1->reltuples = gtr_info2->reltuples;
-	gtr_info2->reltuples = swap_float4;
-
-	swap_int32 = gtr_info1->relallvisible;
-	gtr_info1->relallvisible = gtr_info2->relallvisible;
-	gtr_info2->relallvisible = swap_int32;
-
-	swap_int32 = gtr_info1->relallfrozen;
-	gtr_info1->relallfrozen = gtr_info2->relallfrozen;
-	gtr_info2->relallfrozen = swap_int32;
-
 	/*
 	 * r1's new storage was created for r2, so it must now be recorded as
 	 * belonging to r1.  Otherwise, it would be deleted when r2 is dropped.
@@ -2224,15 +2197,13 @@ swap_global_temp_relation_files(Oid r1, Oid r2,
 	 * the transaction, if r1's old storage is dropped on commit or its new
 	 * storage is dropped on rollback.
 	 */
-	ReassignGlobalTempRelationStorage(rlocator2, r1);
+	TransferGlobalTempRelationStorage(rel2->rd_locator, r1);
 
 	/*
 	 * Recognize that rel1's relfilenumber (swapped from rel2) is new in this
 	 * subtransaction.  The rel2 storage (swapped from rel1) may or may not be
 	 * new.
 	 */
-	rel1 = relation_open(r1, NoLock);
-	rel2 = relation_open(r2, NoLock);
 	rel2->rd_createSubid = rel1->rd_createSubid;
 	rel2->rd_newRelfilelocatorSubid = rel1->rd_newRelfilelocatorSubid;
 	rel2->rd_firstRelfilelocatorSubid = rel1->rd_firstRelfilelocatorSubid;

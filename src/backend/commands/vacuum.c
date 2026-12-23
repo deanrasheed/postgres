@@ -1737,15 +1737,8 @@ vac_get_min_global_temp_frozenxids(TransactionId *min_global_temp_frozenxid,
 			continue;
 
 		/* Update the minimum return values */
-		if (TransactionIdIsValid(proc->gtt_frozenxid) &&
-			(!TransactionIdIsValid(*min_global_temp_frozenxid) ||
-			 TransactionIdPrecedes(proc->gtt_frozenxid, *min_global_temp_frozenxid)))
-			*min_global_temp_frozenxid = proc->gtt_frozenxid;
-
-		if (MultiXactIdIsValid(proc->gtt_minmxid) &&
-			(!MultiXactIdIsValid(*min_global_temp_minmxid) ||
-			 MultiXactIdPrecedes(proc->gtt_minmxid, *min_global_temp_minmxid)))
-			*min_global_temp_minmxid = proc->gtt_minmxid;
+		LowerGlobalTempMinXids(proc->gtt_frozenxid, proc->gtt_minmxid,
+							   min_global_temp_frozenxid, min_global_temp_minmxid);
 	}
 	LWLockRelease(ProcArrayLock);
 }

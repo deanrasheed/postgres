@@ -42,8 +42,8 @@ typedef struct GtrInfo
 
 	/* column statistics info (see SetGlobalTempRelationStatsVersion()) */
 	AttrNumber	stats_natts;	/* number of attributes when column stats were
-								 * last stored, or 0 if none stored, or -1 if
-								 * stale ones were deleted */
+								 * last stored, or 0 if there are none (or
+								 * only stale ones that have been deleted) */
 	XLogRecPtr	stats_attversion;	/* attversion of attribute stats_natts
 									 * when column stats were last stored */
 } GtrInfo;
@@ -67,25 +67,10 @@ typedef struct GtrInfo
 		(target)->relminmxid = (source)->relminmxid; \
 	} while (0)
 
-/*
- * Copy all pg_index attributes that may be session-local for a global
- * temporary index relation from "source" to "target", where the source and
- * target may be of type Form_pg_index or GtrInfo *.
- *
- * Beware of multiple evaluations of arguments!
- */
-#define COPY_PG_INDEX_GTR_INFO(source, target) \
-	do { \
-		(target)->indisvalid = (source)->indisvalid; \
-		(target)->indisready = (source)->indisready; \
-	} while (0)
-
 extern void TrackGlobalTempRelationStorage(Oid relid, RelFileLocator rlocator,
-										   ProcNumber backend, bool create);
+										   bool create);
 extern void SetGlobalTempRelationStorageNonEmpty(RelFileLocator rlocator,
 												 bool is_nonempty);
-extern void ReassignGlobalTempRelationStorage(RelFileLocator rlocator,
-											  Oid newRelid);
 extern void TransferGlobalTempRelationStorage(RelFileLocator rlocator,
 											  Oid newRelid);
 extern void InitGlobalTempRelation(Relation relation);
@@ -95,6 +80,10 @@ extern void ForgetGlobalTempRelation(Oid relid);
 extern void GlobalTempRelationAssumeNewRelfilelocator(Oid relid);
 extern void InvalidateGlobalTempRelation(Oid relid);
 extern void ProcessInvalidatedGlobalTempRelations(void);
+extern void LowerGlobalTempMinXids(TransactionId frozenxid,
+								   MultiXactId minmxid,
+								   TransactionId *min_frozenxid,
+								   MultiXactId *min_minmxid);
 extern void UpdateGlobalTempFrozenXids(void);
 extern void AtEOXact_GlobalTempRelation(bool isCommit);
 extern void AtEOSubXact_GlobalTempRelation(bool isCommit,
